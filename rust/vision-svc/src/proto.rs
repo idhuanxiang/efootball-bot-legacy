@@ -70,6 +70,8 @@ pub struct Msg {
     pub pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proto: Option<u32>,
 
     // ---- OCR ----
     #[serde(skip_serializing_if = "Option::is_none")]

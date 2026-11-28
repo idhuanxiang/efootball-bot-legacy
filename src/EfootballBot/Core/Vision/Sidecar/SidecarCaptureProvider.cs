@@ -45,71 +45,119 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
         _loop = Task.Run(() => RunAsync(hwnd, clientW, clientH, ct), ct);
     }
 
+    private const int MaxConsecutiveFailures = 3;
+    private const long HealthyResetMs = 30_000;
+
     private async Task RunAsync(nint hwnd, int w, int h, CancellationToken ct)
     {
-        VisionSidecarClient? client = null;
-        try
+        int failStreak = 0;
+
+        while (!ct.IsCancellationRequested)
         {
-            client = await VisionSidecarClient.StartAsync(_cfg, hwnd, w, h, ct).ConfigureAwait(false);
-            Client = client;
-            VisionSidecarRuntime.RegisterCapture(this);
-            client.Notification += OnNotification;
+            VisionSidecarClient? client = null;
+            long sessionStartTick = Environment.TickCount64;
+            bool gotFrameInSession = false;
+            bool sessionFailed = false;
 
-            var start = await client.SendAsync(
-                new VisionMsg
-                {
-                    Cmd = "start",
-                    Hwnd = hwnd,
-                    Fps = (uint)Math.Clamp(_cfg.Fps, 1, 120),
-                    Backend = _cfg.Backend,
-                },
-                5000, ct).ConfigureAwait(false);
-            if (start.Ev == "error")
+            try
             {
-                SidecarLog?.Invoke("Error", $"sidecar start 失败：{start.Text}");
-                return;
-            }
+                client = await VisionSidecarClient.StartAsync(_cfg, hwnd, w, h, ct).ConfigureAwait(false);
+                Client = client;
+                VisionSidecarRuntime.RegisterCapture(this);
+                client.Notification += OnNotification;
 
-            SidecarLog?.Invoke("Info", $"sidecar 已接管捕获（PID {client.Pid} v{client.Version}，帧环 {client.Ring.Name}）");
-
-            while (!ct.IsCancellationRequested && !client.IsDisconnected)
-            {
-                int minMs = _minIntervalMs;
-                if (minMs > 0)
-                {
-                    long elapsed = Environment.TickCount64 - _lastPublishTick;
-                    if (elapsed < minMs)
+                var start = await client.SendAsync(
+                    new VisionMsg
                     {
-                        await Task.Delay(Math.Clamp(minMs - (int)elapsed, 8, 50), ct).ConfigureAwait(false);
-                        continue;
+                        Cmd = "start",
+                        Hwnd = hwnd,
+                        Fps = (uint)Math.Clamp(_cfg.Fps, 1, 120),
+                        Backend = _cfg.Backend,
+                    },
+                    5000, ct).ConfigureAwait(false);
+                if (start.Ev == "error")
+                {
+                    SidecarLog?.Invoke("Error", $"sidecar start 失败：{start.Text}");
+                    sessionFailed = true;
+                }
+                else
+                {
+                    SidecarLog?.Invoke("Info", $"sidecar 已接管捕获（PID {client.Pid} v{client.Version}，帧环 {client.Ring.Name}）");
+
+                    while (!ct.IsCancellationRequested && !client.IsDisconnected)
+                    {
+                        int minMs = _minIntervalMs;
+                        if (minMs > 0)
+                        {
+                            long elapsed = Environment.TickCount64 - _lastPublishTick;
+                            if (elapsed < minMs)
+                            {
+                                await Task.Delay(Math.Clamp(minMs - (int)elapsed, 8, 50), ct).ConfigureAwait(false);
+                                continue;
+                            }
+                        }
+                        bool got = client.Ring.TryReadLatest(out var frame);
+                        if (got)
+                        {
+                            gotFrameInSession = true;
+                            Publish(frame);
+                        }
+                        int waitMs = minMs > 0 && got
+                            ? Math.Clamp(minMs - (int)(Environment.TickCount64 - _lastPublishTick), 8, 50)
+                            : 16;
+                        await Task.Delay(waitMs, ct).ConfigureAwait(false);
+                    }
+
+                    if (!ct.IsCancellationRequested && client.IsDisconnected)
+                    {
+                        sessionFailed = true;
                     }
                 }
-                bool got = client.Ring.TryReadLatest(out var frame);
-                if (got)
-                {
-                    Publish(frame);
-                }
-                int waitMs = minMs > 0 && got
-                    ? Math.Clamp(minMs - (int)(Environment.TickCount64 - _lastPublishTick), 8, 50)
-                    : 16;
-                await Task.Delay(waitMs, ct).ConfigureAwait(false);
             }
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
-        {
-            SidecarLog?.Invoke("Error", $"sidecar 捕获失败：{ex.Message}");
-        }
-        finally
-        {
-            VisionSidecarRuntime.UnregisterCapture(this);
-            if (client is not null)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                client.Notification -= OnNotification;
-                try { await client.SendAsync(VisionMsg.CmdOf("stop"), 1000).ConfigureAwait(false); } catch { }
-                await client.DisposeAsync().ConfigureAwait(false);
+                break;
             }
-            Client = null;
+            catch (Exception ex)
+            {
+                sessionFailed = true;
+                SidecarLog?.Invoke("Error", $"sidecar 捕获失败：{ex.Message}");
+            }
+            finally
+            {
+                VisionSidecarRuntime.UnregisterCapture(this);
+                if (client is not null)
+                {
+                    client.Notification -= OnNotification;
+                    try { await client.SendAsync(VisionMsg.CmdOf("stop"), 1000).ConfigureAwait(false); } catch { }
+                    await client.DisposeAsync().ConfigureAwait(false);
+                }
+                Client = null;
+            }
+
+            if (ct.IsCancellationRequested || !sessionFailed)
+                break;
+
+            if (gotFrameInSession && Environment.TickCount64 - sessionStartTick >= HealthyResetMs)
+                failStreak = 0;
+
+            failStreak++;
+            if (failStreak >= MaxConsecutiveFailures)
+            {
+                SidecarLog?.Invoke("Error", $"sidecar 连续 {failStreak} 次异常中断，停止重建并交由主引擎回退进程内捕获");
+                break;
+            }
+
+            int backoffMs = 1000 * (1 << (failStreak - 1));
+            SidecarLog?.Invoke("Warn", $"sidecar 异常断开（第 {failStreak}/{MaxConsecutiveFailures} 次），{backoffMs}ms 后自动重建");
+            try
+            {
+                await Task.Delay(backoffMs, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
         }
     }
 

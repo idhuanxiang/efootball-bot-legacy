@@ -51,6 +51,7 @@ public sealed class VisionMsg
     [JsonPropertyName("ms")] public double? Ms { get; set; }
     [JsonPropertyName("pid")] public uint? Pid { get; set; }
     [JsonPropertyName("version")] public string? Version { get; set; }
+    [JsonPropertyName("proto")] public uint? Proto { get; set; }
 
     // —— OCR ——
     [JsonPropertyName("words")] public List<SidecarWord>? Words { get; set; }

@@ -142,6 +142,12 @@ impl WgcCapturer {
         "wgc"
     }
 
+    pub fn recycle(&mut self, buf: Vec<u8>) {
+        if buf.capacity() > 0 {
+            self.buf = buf;
+        }
+    }
+
     /// 取一帧；超时返回 Ok(None)。
     pub fn next_frame(&mut self, timeout_ms: u32) -> io::Result<Option<GrabResult>> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);

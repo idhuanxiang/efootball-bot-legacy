@@ -119,4 +119,29 @@ public class VisionSidecarTests
         Assert.Equal("error", reply.Ev);
         Assert.Contains("未知命令", reply.Text ?? "");
     }
+
+    [Fact]
+    public void Config_defaults_keep_sidecar_and_yolo_disabled_with_auto_backend()
+    {
+        var cfg = new VisionSidecarConfig();
+        Assert.False(cfg.Enabled);
+        Assert.False(cfg.UseForYolo);
+        Assert.Equal("auto", cfg.Backend);
+    }
+
+    [Fact]
+    public void VisionMsg_roundtrips_protocol_version_in_json()
+    {
+        var msg = new VisionMsg
+        {
+            Cmd = "init",
+            Proto = VisionSidecarClient.ExpectedProtocolVersion,
+        };
+        var json = System.Text.Json.JsonSerializer.Serialize(msg, VisionMsg.Json);
+        Assert.Contains("\"proto\":1", json);
+
+        var decoded = System.Text.Json.JsonSerializer.Deserialize<VisionMsg>(json, VisionMsg.Json);
+        Assert.NotNull(decoded);
+        Assert.Equal(VisionSidecarClient.ExpectedProtocolVersion, decoded!.Proto);
+    }
 }

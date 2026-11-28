@@ -520,6 +520,14 @@ pub fn mostly_black(f: &GrabResult) -> bool {
     n == 0 || sum / (n * 3) < 8
 }
 
+impl DxgiCapturer {
+    pub fn recycle(&mut self, buf: Vec<u8>) {
+        if buf.capacity() > 0 {
+            self.buf = buf;
+        }
+    }
+}
+
 /// 捕获后端统一入口：DXGI（整屏/窗口裁剪）与 WGC（窗口级，遮挡/后台可用）。
 pub enum Capturer {
     Dxgi(DxgiCapturer),
@@ -527,19 +535,19 @@ pub enum Capturer {
 }
 
 impl Capturer {
-    /// backend: "dxgi" | "wgc" | 其它（=auto：先 DXGI，失败且窗口有效则 WGC）
+    /// backend: "dxgi" | "wgc" | 其它（=auto：有窗口时优先 WGC，失败回退 DXGI；整屏走 DXGI）
     pub fn new(backend: &str, hwnd: isize) -> io::Result<Capturer> {
         match backend {
             "wgc" => Ok(Capturer::Wgc(crate::capture_wgc::WgcCapturer::new(hwnd)?)),
             "dxgi" => Ok(Capturer::Dxgi(DxgiCapturer::new(hwnd)?)),
-            _ => match DxgiCapturer::new(hwnd) {
-                Ok(c) => Ok(Capturer::Dxgi(c)),
-                Err(e) if hwnd != 0 => {
-                    eprintln!("DXGI 不可用（{e}），改走 WGC");
-                    Ok(Capturer::Wgc(crate::capture_wgc::WgcCapturer::new(hwnd)?))
+            _ if hwnd != 0 => match crate::capture_wgc::WgcCapturer::new(hwnd) {
+                Ok(c) => Ok(Capturer::Wgc(c)),
+                Err(e) => {
+                    eprintln!("WGC 不可用（{e}），回退 DXGI");
+                    Ok(Capturer::Dxgi(DxgiCapturer::new(hwnd)?))
                 }
-                Err(e) => Err(e),
             },
+            _ => Ok(Capturer::Dxgi(DxgiCapturer::new(hwnd)?)),
         }
     }
 
@@ -547,6 +555,13 @@ impl Capturer {
         match self {
             Capturer::Dxgi(_) => "dxgi",
             Capturer::Wgc(_) => "wgc",
+        }
+    }
+
+    pub fn recycle(&mut self, buf: Vec<u8>) {
+        match self {
+            Capturer::Dxgi(c) => c.recycle(buf),
+            Capturer::Wgc(c) => c.recycle(buf),
         }
     }
 

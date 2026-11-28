@@ -17,6 +17,7 @@ namespace EfootballBot.Core.Vision.Sidecar;
 /// </summary>
 public sealed class VisionSidecarClient : IAsyncDisposable
 {
+    public const uint ExpectedProtocolVersion = 1;
     private readonly Process _proc;
     private readonly NamedPipeServerStream _pipe;
     private readonly StreamReader _reader;
@@ -155,6 +156,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
                 H = (uint)Math.Max(2, height),
                 Hwnd = hwnd,
                 Backend = cfg.Backend,
+                Proto = ExpectedProtocolVersion,
                 Models = SidecarModelLocator.Locate(cfg.ModelsDir),
                 Up = client.EnsureUploadRing(),
             };
@@ -162,6 +164,9 @@ public sealed class VisionSidecarClient : IAsyncDisposable
             var ack = await client.SendAsync(init, 15000, ct).ConfigureAwait(false);
             if (ack.Ev == "error")
                 throw new InvalidOperationException($"vision-svc init 失败：{ack.Text}（stderr: {client.StderrSnapshot}）");
+            if (ack.Proto != ExpectedProtocolVersion)
+                throw new InvalidOperationException(
+                    $"vision-svc 协议版本不兼容：期望 v{ExpectedProtocolVersion}，实际 {(ack.Proto?.ToString() ?? "旧版/未知")}，请重新构建 vision-svc.exe");
 
             try
             {

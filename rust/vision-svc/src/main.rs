@@ -27,6 +27,7 @@ use proto::Msg;
 use shm::FrameRing;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const PROTO_VERSION: u32 = 1;
 
 struct Args {
     pipe: Option<String>,
@@ -600,6 +601,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                             *shared.ring.lock().unwrap() = Some(ring);
                             let mut ack = Msg::ack(id, None);
                             ack.version = Some(VERSION.to_string());
+                            ack.proto = Some(PROTO_VERSION);
                             ack.shm = Some(shm_name.clone());
                             ack.w = Some(w);
                             ack.h = Some(h);
@@ -1093,6 +1095,7 @@ fn spawn_capture_thread(
                     if verbose {
                         ev.dbg = Some(f.dbg.clone());
                     }
+                    cap.recycle(f.bgra);
                     if ev_tx.send(ev).is_err() {
                         break;
                     }
@@ -1100,6 +1103,7 @@ fn spawn_capture_thread(
                 Ok(None) => {}
                 Err(e) => {
                     let _ = ev_tx.send(Msg::log("Warn", format!("捕获异常，重建: {e}")));
+                    std::thread::sleep(Duration::from_millis(250));
                     let hwnd2 = *shared.hwnd.lock().unwrap();
                     let req = shared.backend.lock().unwrap().clone();
                     match capture::Capturer::new(&req, hwnd2) {
