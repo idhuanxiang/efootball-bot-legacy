@@ -403,7 +403,8 @@ public class BugFixRegressionTests
     [Fact]
     public void SidecarDetectors_DoubleDispose_IsIdempotent()
     {
-        var cfg = new VisionSidecarConfig { ExePath = typeof(SidecarDetector).Assembly.Location };
+        // Enabled=true：本用例验证 Dispose 幂等，需要构造出可用配置（默认关闭会被后端直接拒绝）
+        var cfg = new VisionSidecarConfig { Enabled = true, ExePath = typeof(SidecarDetector).Assembly.Location };
         var det = new SidecarDetector(cfg);
         det.Dispose();
         det.Dispose();

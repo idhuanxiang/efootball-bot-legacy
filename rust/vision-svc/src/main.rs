@@ -413,6 +413,14 @@ fn ocr_threads() -> usize {
     8
 }
 
+/// YOLO 线程数单独定：模型小（2.4M 参数），线程开满会因 SMT 过度订阅变慢，
+/// 按物理核数（逻辑核/2）取 2~8。实测 8 线程 → 4 线程：推理 24.4ms → 18.2ms。
+fn yolo_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 8))
+        .unwrap_or(4)
+}
+
 fn ensure_ort_dylib() {
     if std::env::var_os("ORT_DYLIB_PATH").is_some() {
         return;
@@ -822,11 +830,16 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                                 let engine = eng.as_mut().unwrap();
                                 let res = engine.recognize(&img);
                                 let (det_ms, rec_ms) = (engine.last_det_ms, engine.last_rec_ms);
+                                let (prep_ms, infer_ms, post_ms) =
+                                    (engine.last_prep_ms, engine.last_infer_ms, engine.last_post_ms);
                                 match res {
                                     Ok(words) => {
                                         let mut ev = Msg::ev("ocr");
                                         ev.id = id;
                                         ev.ms = Some(t.elapsed().as_secs_f64() * 1000.0);
+                                        ev.prep_ms = Some(prep_ms);
+                                        ev.infer_ms = Some(infer_ms);
+                                        ev.post_ms = Some(post_ms);
                                         ev.w = Some(s.1);
                                         ev.h = Some(s.2);
                                         ev.text = Some(format!("det {det_ms:.1}ms rec {rec_ms:.1}ms"));
@@ -909,7 +922,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                                             continue;
                                         }
                                     };
-                                    match infer::YoloEngine::new(&model, paths.classes.as_deref(), ocr_threads(), infer::Ep::from_name(&args.ep)) {
+                                    match infer::YoloEngine::new(&model, paths.classes.as_deref(), yolo_threads(), infer::Ep::from_name(&args.ep)) {
                                         Ok(e) => *y = Some(e),
                                         Err(e) => {
                                             conn.send(&Msg::err(id, format!("YOLO 加载失败: {e}")).to_line())?;
@@ -924,11 +937,16 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                             let engine = y.as_mut().unwrap();
                             let res = engine.detect(&img, 0.25, 0.45);
                             let ms = engine.last_ms;
+                            let (prep_ms, infer_ms, post_ms) =
+                                (engine.last_prep_ms, engine.last_infer_ms, engine.last_post_ms);
                             match res {
                                 Ok(dets) => {
                                     let mut ev = Msg::ev("detect");
                                     ev.id = id;
                                     ev.ms = Some(t.elapsed().as_secs_f64() * 1000.0);
+                                    ev.prep_ms = Some(prep_ms);
+                                    ev.infer_ms = Some(infer_ms);
+                                    ev.post_ms = Some(post_ms);
                                     ev.text = Some(format!(
                                         "yolo {ms:.1}ms {} 框 dims={:?} max_score={:.3}",
                                         dets.len(),

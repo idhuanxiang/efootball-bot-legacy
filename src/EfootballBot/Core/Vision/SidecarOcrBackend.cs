@@ -24,6 +24,12 @@ internal sealed class SidecarOcrBackend : IOcrBackend
     public SidecarOcrBackend(VisionSidecarConfig cfg)
     {
         _cfg = cfg;
+        // 总开关关闭（或自检判定不可用）时立即失败让 OcrRecognizer 回退，
+        // 避免每帧再拉起一次注定失败的进程。
+        if (!cfg.Enabled)
+            throw new InvalidOperationException("vision-svc 总开关已关闭");
+        if (VisionSidecarSelfCheck.Health is { Usable: false } health)
+            throw new InvalidOperationException($"vision-svc 自检未通过：{health.Reason}");
         // 构造时校验 vision-svc.exe 是否存在，缺失立即抛异常以触发 SimdPaddle/RapidV6 回退
         if (VisionSidecarRuntime.SharedClient is null && VisionSidecarLocator.Locate(cfg.ExePath) is null)
             throw new global::System.IO.FileNotFoundException("未找到 vision-svc.exe", cfg.ExePath);

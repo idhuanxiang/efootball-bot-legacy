@@ -229,12 +229,19 @@ public partial class MainWindow
         // OCR 性能档（0=默认 / 1=提速：检测长边 640）
         CmbOcrPerf.SelectedIndex = _cfg.OcrPerf.DetLimitSideLength > 0 ? 1 : 0;
 
-        // Rust 视觉 sidecar：开关 + exe 就绪状态（只做提示，找不到时引擎自动回退）
+        // Rust 视觉 sidecar：开关 + 就绪/自检状态（只做提示，找不到或自检失败时引擎自动回退）
         ChkVisionSidecar.IsChecked = _cfg.VisionSidecar.Enabled;
         var sidecarExe = EfootballBot.Core.Vision.Sidecar.VisionSidecarLocator.Locate(_cfg.VisionSidecar.ExePath);
-        TxtVisionSidecarState.Text = sidecarExe is null
-            ? @"未找到 vision-svc.exe（rust\build.bat 构建后放到程序目录）"
-            : "已就绪";
+        var health = EfootballBot.Core.Vision.Sidecar.VisionSidecarSelfCheck.Health;
+        TxtVisionSidecarState.Text = !_cfg.VisionSidecar.Enabled
+            ? "已关闭（捕获/检测走进程内）"
+            : health is { Usable: false } h
+                ? $"上次自检未通过：{h.Reason}（已回退进程内）"
+                : health is { Usable: true }
+                    ? "自检通过（上次已用 vision-svc）"
+                    : sidecarExe is null
+                        ? @"未找到 vision-svc.exe（rust\build.bat 构建后放到程序目录）"
+                        : "已就绪（开始挂机时自检）";
 
         // OCR 频率 / 预览间隔：配置值可能是手改的（不在预设档位里）。原来匹配不到就什么都不设，
         // 界面停在上一次的选中项上——用户以为生效的是显示的那个值。改为落到最接近的档位。

@@ -158,6 +158,10 @@ public sealed class BotEngine : IDisposable
     private bool _blackGdiUnparked;
     /// <summary>捕获熔断后是否已降级 GDI（每次运行一次，降级失败才真正停机）。</summary>
     private bool _gdiFallbackTried;
+    /// <summary>本次运行已放弃 sidecar 捕获（运行期崩溃后切回进程内，不再重试拉起）。</summary>
+    private bool _sidecarCaptureGivenUp;
+    /// <summary>sidecar 分段耗时日志上次输出时间（60s 节流，验证默认路径是否真的更快）。</summary>
+    private DateTime _lastSidecarStatAt;
     /// <summary>黑帧暂停告警上次输出时间（30s 节流）。</summary>
     private DateTime _lastBlackLogAt;
     /// <summary>陈旧帧告警上次输出时间（5 分钟节流）。</summary>
@@ -616,6 +620,33 @@ public sealed class BotEngine : IDisposable
                         }
                         long roundStartTick = Environment.TickCount64;
                         long actionStartMs = Pad.BusyMs;
+                        // sidecar 捕获进程运行期崩溃/断连：`IsRunning` 归 false、帧永久停在最后一帧。
+                        // 旧实现只有启动时 6s 超时，运行期崩溃会让挂机静默空转，这里主动切回进程内链路。
+                        if (Capture.SidecarActive && !Capture.IsRunning)
+                        {
+                            _sidecarCaptureGivenUp = true;
+                            LogInternal("vision-svc 捕获进程已退出，自动切回进程内捕获", LogLevel.Warn);
+                            var fw = Observation.LatestFrame?.Width ?? 0;
+                            var fh = Observation.LatestFrame?.Height ?? 0;
+                            Capture.DisableSidecar();
+                            try { await StartCaptureAsync(fw > 0 ? fw : 1280, fh > 0 ? fh : 720); }
+                            catch (Exception ex) { LogInternal($"切回进程内捕获失败：{ex.Message}", LogLevel.Error); }
+                        }
+                        // 每 60s 落一条 sidecar 分段耗时：让"快不快"在日常日志里可见，而不是只能靠探针。
+                        if (Capture.SidecarActive && (DateTime.Now - _lastSidecarStatAt).TotalSeconds >= 60)
+                        {
+                            _lastSidecarStatAt = DateTime.Now;
+                            if (Vision.Sidecar.VisionSidecarRuntime.SharedClient is { } sc &&
+                                (sc.LastOcrStages is not null || sc.LastDetectStages is not null))
+                            {
+                                var txt = sc.LastOcrStages is { } o
+                                    ? $"[sidecar 耗时] OCR 往返 {o.RoundTrip:F0}ms（预处理 {o.Prep:F1} / 推理 {o.Infer:F1} / 后处理 {o.Post:F1}）"
+                                    : "[sidecar 耗时] 本轮无 OCR 样本";
+                                if (sc.LastDetectStages is { } d)
+                                    txt += $"；YOLO 往返 {d.RoundTrip:F0}ms（推理 {d.Infer:F1}）";
+                                LogInternal(txt, LogLevel.Info);
+                            }
+                        }
                         var obs = await ObserveAsync(token);
                         // GDI 兜底 + 后台停靠 = 黑帧（PrintWindow 取不到屏外 D3D 内容）：
                         // 停靠看门狗与还原会互相打架——整体停掉停靠（还原窗口 + 停看门狗），
@@ -1530,9 +1561,14 @@ public sealed class BotEngine : IDisposable
     private async Task StartCaptureAsync(int w, int h)
     {
         var failures = new List<string>();
-        // —— 方案 A：Rust sidecar 接管捕获（配置开启时优先；任何失败自动回退原 WGC/DXGI/GDI 链）——
-        if (_cfg.VisionSidecar.Enabled && _cfg.VisionSidecar.UseForCapture &&
-            await TryStartSidecarAsync(w, h, failures)) return;
+        // —— 方案 A：Rust sidecar 接管捕获（默认路径；启动自检失败则静默回退原 WGC/DXGI/GDI 链）——
+        if (_cfg.VisionSidecar.Enabled && _cfg.VisionSidecar.UseForCapture && !_sidecarCaptureGivenUp)
+        {
+            // 每次开始挂机重测一次（exe/模型/握手），结论只留一条日志
+            Vision.Sidecar.VisionSidecarSelfCheck.Reset();
+            var health = await Vision.Sidecar.VisionSidecarSelfCheck.EnsureAsync(_cfg.VisionSidecar, LogInternal);
+            if (health.Usable && await TryStartSidecarAsync(w, h, failures)) return;
+        }
         async Task<bool> TryStartSidecarAsync(int sw, int sh, List<string> fails)
         {
             try

@@ -127,7 +127,8 @@ public static class EngineServices
     private static string OcrKey(AppConfig cfg)
         => $"{cfg.OcrEngine}|{cfg.OcrPerf.DetLimitSideLength}|{cfg.OcrPerf.LineReread}|" +
            $"{cfg.UnlimitedOcr.Endpoint}|{cfg.UnlimitedOcr.Model}|{cfg.UnlimitedOcr.Prompt}|{cfg.UnlimitedOcr.TimeoutSeconds}|" +
-           $"{cfg.VisionSidecar.ExePath}|{cfg.VisionSidecar.ModelsDir}|{cfg.VisionSidecar.Verbose}";
+           $"{cfg.VisionSidecar.ExePath}|{cfg.VisionSidecar.ModelsDir}|{cfg.VisionSidecar.Verbose}|" +
+           $"{cfg.VisionSidecar.Enabled}";
 
     private static string PerceptionKey(AppConfig cfg)
         => $"{cfg.Yolo.Enabled}|{cfg.Yolo.ScoreThreshold:F3}|{cfg.Yolo.NmsIou:F3}|" +

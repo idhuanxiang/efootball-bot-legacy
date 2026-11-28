@@ -49,6 +49,11 @@ public sealed class VisionMsg
     [JsonPropertyName("slot")] public uint? Slot { get; set; }
     [JsonPropertyName("ts")] public ulong? Ts { get; set; }
     [JsonPropertyName("ms")] public double? Ms { get; set; }
+
+    /// <summary>分阶段耗时：预处理 / 推理 / 后处理（毫秒）。</summary>
+    [JsonPropertyName("prep_ms")] public double? PrepMs { get; set; }
+    [JsonPropertyName("infer_ms")] public double? InferMs { get; set; }
+    [JsonPropertyName("post_ms")] public double? PostMs { get; set; }
     [JsonPropertyName("pid")] public uint? Pid { get; set; }
     [JsonPropertyName("version")] public string? Version { get; set; }
     [JsonPropertyName("proto")] public uint? Proto { get; set; }

@@ -43,6 +43,12 @@ if (args.Length >= 2 && args[0] == "--yolo-ab")
     return await YoloAb.RunAsync(args[1]);
 }
 
+// --frame-breakdown <png>：拆开每帧耗时（往返/预处理/推理/后处理），判断该不该默认走 sidecar
+if (args.Length >= 2 && args[0] == "--frame-breakdown")
+{
+    return await FrameBreakdown.RunAsync(args[1]);
+}
+
 var exe = args.Length > 0 && File.Exists(args[0]) ? args[0] : VisionSidecarLocator.Locate(null);
 Console.WriteLine($"exe = {exe ?? "<未找到>"}");
 if (exe is null)
@@ -310,5 +316,95 @@ static class YoloAb
         sw2.Stop();
         Console.WriteLine($"侧车   YOLO: {sw2.Elapsed.TotalMilliseconds / 5:F1} ms/帧  {client.LastDetectInfo}");
         return 0;
+    }
+}
+
+/// <summary>
+/// 每帧耗时分解：同一帧上分别跑 OCR 与 YOLO，按「往返 / sidecar 合计 / 预处理 / 推理 / 后处理」拆开。
+/// 用于决定是否把抓帧+OCR+YOLO 默认交给 sidecar（见设置里的「交给 vision-svc」）。
+/// </summary>
+static class FrameBreakdown
+{
+    private const int Warmup = 2;
+    private const int Rounds = 10;
+
+    public static async Task<int> RunAsync(string png)
+    {
+        using var bmp = SkiaSharp.SKBitmap.Decode(png);
+        if (bmp is null) { Console.WriteLine($"解码失败：{png}"); return 2; }
+        var info = new SkiaSharp.SKImageInfo(bmp.Width, bmp.Height, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Unpremul);
+        using var conv = new SkiaSharp.SKBitmap(info);
+        bmp.CopyTo(conv, SkiaSharp.SKColorType.Bgra8888);
+        var frame = new FrameData(conv.Bytes, bmp.Width, bmp.Height, 0);
+
+        var exe = VisionSidecarLocator.Locate(null);
+        if (exe is null) { Console.WriteLine("未找到 vision-svc.exe：先跑 rust\\build.bat"); return 2; }
+
+        var cfg = new EfootballBot.Core.Config.VisionSidecarConfig { ExePath = exe, Verbose = true };
+        Console.WriteLine($"帧 {frame.Width}x{frame.Height}  （每项 {Rounds} 次平均，含共享内存上传与 IPC）");
+        await using var client = await VisionSidecarClient.StartAsync(cfg, hwnd: 0, width: 1920, height: 1080);
+
+        // OCR
+        for (var i = 0; i < Warmup; i++) await client.RecognizeAsync(frame);
+        var ocr = new Accum();
+        for (var i = 0; i < Rounds; i++)
+        {
+            var ms = await Timed(() => client.RecognizeAsync(frame));
+            ocr.Add(client.LastOcrStages, ms);
+        }
+        var ocrInfo = client.LastOcrInfo ?? "";
+
+        // YOLO
+        for (var i = 0; i < Warmup; i++) await client.DetectAsync(frame);
+        var yolo = new Accum();
+        for (var i = 0; i < Rounds; i++)
+        {
+            var ms = await Timed(() => client.DetectAsync(frame));
+            yolo.Add(client.LastDetectStages, ms);
+        }
+        var yoloInfo = client.LastDetectInfo ?? "";
+
+        try { await client.SendAsync(VisionMsg.CmdOf("stop"), 1000); } catch { }
+
+        Console.WriteLine();
+        Console.WriteLine("| 阶段 | OCR (ms) | YOLO (ms) |");
+        Console.WriteLine("|---|---|---|");
+        Console.WriteLine($"| 往返（含上传+IPC） | {ocr.RoundTrip / Rounds:F1} | {yolo.RoundTrip / Rounds:F1} |");
+        Console.WriteLine($"| sidecar 合计 | {ocr.Total / Rounds:F1} | {yolo.Total / Rounds:F1} |");
+        Console.WriteLine($"| 预处理 | {ocr.Prep / Rounds:F1} | {yolo.Prep / Rounds:F1} |");
+        Console.WriteLine($"| 推理 | {ocr.Infer / Rounds:F1} | {yolo.Infer / Rounds:F1} |");
+        Console.WriteLine($"| 后处理 | {ocr.Post / Rounds:F1} | {yolo.Post / Rounds:F1} |");
+        Console.WriteLine();
+        if (ocrInfo.Length > 0) Console.WriteLine($"OCR 诊断：{ocrInfo}");
+        if (yoloInfo.Length > 0) Console.WriteLine($"YOLO 诊断：{yoloInfo}");
+        Console.WriteLine("判读：往返与合计的差额 = IPC/上传成本；推理占大头 → 换 EP 才有收益；预处理占大头 → 优化 letterbox。");
+        return 0;
+    }
+
+    private static async Task<double> Timed(Func<Task> action)
+    {
+        var sw = Stopwatch.StartNew();
+        await action();
+        sw.Stop();
+        return sw.Elapsed.TotalMilliseconds;
+    }
+
+    private sealed class Accum
+    {
+        public double RoundTrip;
+        public double Total;
+        public double Prep;
+        public double Infer;
+        public double Post;
+
+        public void Add(StageTiming? stages, double roundTrip)
+        {
+            RoundTrip += roundTrip;
+            if (stages is null) return;
+            Total += stages.Total;
+            Prep += stages.Prep;
+            Infer += stages.Infer;
+            Post += stages.Post;
+        }
     }
 }

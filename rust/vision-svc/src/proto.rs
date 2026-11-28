@@ -66,6 +66,13 @@ pub struct Msg {
     pub ts: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ms: Option<f64>,
+    /// 分阶段耗时（ocr/detect 事件）：预处理 / 推理 / 后处理，用于定位慢在哪一段
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prep_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub infer_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

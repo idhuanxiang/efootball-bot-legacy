@@ -10,6 +10,13 @@ using EfootballBot.Core.System;
 
 namespace EfootballBot.Core.Vision.Sidecar;
 
+/// <summary>一次 RPC 的分阶段耗时（毫秒）：RoundTrip 含 IPC，其余由 sidecar 内部计时。</summary>
+public sealed record StageTiming(double RoundTrip, double Prep, double Infer, double Post)
+{
+    public override string ToString() =>
+        $"往返 {RoundTrip:F0}ms（预处理 {Prep:F1} / 推理 {Infer:F1} / 后处理 {Post:F1}）";
+}
+
 /// <summary>
 /// Rust <c>vision-svc</c> 的托管客户端：拉起进程、建管道 server、握手 init、收发 JSON Lines、读共享内存帧。
 /// 方向约定沿用现有 Worker：**GUI/Worker 建 server，sidecar 作为 client 连进来**（与
@@ -48,6 +55,13 @@ public sealed class VisionSidecarClient : IAsyncDisposable
 
     /// <summary>最近一次 detect 的 sidecar 诊断文本（dims/max_score）。</summary>
     public string? LastDetectInfo { get; private set; }
+
+    /// <summary>最近一次 ocr 的文字摘要（det/rec 分段毫秒），供日志/探针展示。</summary>
+    public string? LastOcrInfo { get; private set; }
+    /// <summary>最近一次 ocr 的分阶段耗时（往返 / 预处理 / 推理 / 后处理，毫秒）。</summary>
+    public StageTiming? LastOcrStages { get; private set; }
+    /// <summary>最近一次 detect 的分阶段耗时。</summary>
+    public StageTiming? LastDetectStages { get; private set; }
 
     public string StderrSnapshot { get { lock (_stderr) { return _stderr.ToString(); } } }
 
@@ -93,6 +107,10 @@ public sealed class VisionSidecarClient : IAsyncDisposable
         psi.ArgumentList.Add(pipeName);
         psi.ArgumentList.Add("--parent");
         psi.ArgumentList.Add(Environment.ProcessId.ToString());
+        // auto/dml 都传 dml：sidecar 内 DML 初始化失败会自行回落 CPU（见 infer::commit_session）
+        var ep = string.IsNullOrWhiteSpace(cfg.Ep) ? "cpu" : cfg.Ep.Trim().ToLowerInvariant();
+        psi.ArgumentList.Add("--ep");
+        psi.ArgumentList.Add(ep == "cpu" ? "cpu" : "dml");
         if (cfg.Verbose) psi.ArgumentList.Add("--console");
 
         var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
@@ -204,6 +222,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
     /// <param name="fromCapture">true = 这一帧就是本侧车刚捕获的帧，直接用，不写上传共享内存。</param>
     public async Task<OcrResult> RecognizeAsync(FrameData frame, bool fromCapture = false, CancellationToken ct = default)
     {
+        var sw = Stopwatch.StartNew();
         VisionMsg reply;
         if (fromCapture)
         {
@@ -230,6 +249,9 @@ public sealed class VisionSidecarClient : IAsyncDisposable
         }
         if (reply.Ev == "error")
             throw new InvalidOperationException($"sidecar OCR 失败：{reply.Text}");
+        LastOcrInfo = reply.Text;
+        LastOcrStages = new StageTiming(sw.Elapsed.TotalMilliseconds,
+            reply.PrepMs ?? 0, reply.InferMs ?? 0, reply.PostMs ?? 0);
         var words = (reply.Words ?? new List<SidecarWord>())
             .Select(w => new OcrWord(w.T, w.X, w.Y, w.W, w.H, w.S))
             .ToList();
@@ -242,6 +264,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
     public async Task<IReadOnlyList<(int C, float S, float X, float Y, float W, float H)>> DetectAsync(
         FrameData frame, bool fromCapture = false, CancellationToken ct = default)
     {
+        var sw = Stopwatch.StartNew();
         VisionMsg reply;
         if (fromCapture)
         {
@@ -269,6 +292,8 @@ public sealed class VisionSidecarClient : IAsyncDisposable
         if (reply.Ev == "error")
             throw new InvalidOperationException($"sidecar detect 失败：{reply.Text}");
         LastDetectInfo = reply.Text;
+        LastDetectStages = new StageTiming(sw.Elapsed.TotalMilliseconds,
+            reply.PrepMs ?? 0, reply.InferMs ?? 0, reply.PostMs ?? 0);
         return (reply.Boxes ?? new List<SidecarBox>())
             .Select(b => (b.C, b.S, b.X, b.Y, b.W, b.H))
             .ToList();

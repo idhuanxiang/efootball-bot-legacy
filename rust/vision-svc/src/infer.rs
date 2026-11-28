@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::{Tensor, TensorRef};
 
 use crate::ocr::{ctc_decode, db_postprocess, det_preprocess, load_dict, rec_preprocess, DetBox, Word};
 use crate::preproc::{letterbox_rgb, rgb_to_chw_f32, Bgra};
@@ -28,14 +28,21 @@ pub struct YoloEngine {
     pub classes: Vec<String>,
     input_w: u32,
     input_h: u32,
+    /// 预处理缓冲逐帧复用：省掉每帧重建 1.2MB(RGB24) + 4.9MB(CHW) 的分配/清零
+    rgb: Vec<u8>,
+    chw: Vec<f32>,
     pub last_ms: f64,
+    /// 三阶段耗时（毫秒）：预处理 / 推理 / 后处理（解析 + NMS）
+    pub last_prep_ms: f64,
+    pub last_infer_ms: f64,
+    pub last_post_ms: f64,
     pub last_dims: Vec<usize>,
     pub last_max_score: f32,
 }
 
 impl YoloEngine {
     pub fn new(model: &str, classes_txt: Option<&str>, threads: usize, ep: Ep) -> Result<YoloEngine, Box<dyn std::error::Error>> {
-        let session = builder(ep, threads)?.commit_from_file(model)?;
+        let session = commit_session(ep, threads, model)?;
         let classes = match classes_txt.and_then(|p| std::fs::read_to_string(p).ok()) {
             Some(t) => t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
             None => Vec::new(),
@@ -45,7 +52,12 @@ impl YoloEngine {
             classes,
             input_w: 640,
             input_h: 640,
+            rgb: Vec::new(),
+            chw: Vec::new(),
             last_ms: 0.0,
+            last_prep_ms: 0.0,
+            last_infer_ms: 0.0,
+            last_post_ms: 0.0,
             last_dims: Vec::new(),
             last_max_score: 0.0,
         })
@@ -54,15 +66,27 @@ impl YoloEngine {
     pub fn detect(&mut self, img: &Bgra<'_>, score_thresh: f32, iou_thresh: f32) -> Result<Vec<Detect>, Box<dyn std::error::Error>> {
         let t0 = Instant::now();
         let (iw, ih) = (self.input_w, self.input_h);
-        let mut rgb = Vec::new();
+        let t_prep = Instant::now();
+        let mut rgb = std::mem::take(&mut self.rgb);
         let (scale, ox, oy, nw, nh) = letterbox_rgb(img, iw, ih, 114, &mut rgb);
-        let mut chw = vec![0f32; (iw * ih * 3) as usize];
+        let mut chw = std::mem::take(&mut self.chw);
+        let chw_len = (iw * ih * 3) as usize;
+        if chw.len() != chw_len {
+            chw.resize(chw_len, 0.0);
+        }
         rgb_to_chw_f32(&rgb, iw, ih, &mut chw);
+        self.last_prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
 
-        let input = Tensor::<f32>::from_array(([1usize, 3, ih as usize, iw as usize], chw))?;
+        let t_infer = Instant::now();
+        // 借用张量输入：chw 就地复用，不再把 4.9MB Vec 交给 ORT 所有权
+        let input = TensorRef::<f32>::from_array_view(
+            ([1usize, 3, ih as usize, iw as usize], &chw[..]),
+        )?;
         let outputs = self.session.run(ort::inputs![input])?;
         let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
         let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+        self.last_infer_ms = t_infer.elapsed().as_secs_f64() * 1000.0;
+        let t_post = Instant::now();
 
         self.last_dims = dims.clone();
         self.last_max_score = data.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
@@ -109,6 +133,9 @@ impl YoloEngine {
                 let _ = (nw, nh);
             }
         }
+        self.rgb = rgb;
+        self.chw = chw;
+        self.last_post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
         self.last_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(nms(dets, iou_thresh))
     }
@@ -219,7 +246,8 @@ pub enum Ep {
 impl Ep {
     pub fn from_name(s: &str) -> Ep {
         match s {
-            "dml" | "directml" => Ep::Dml,
+            // auto/gpu：先试 DirectML，初始化失败由 commit_session 回落 CPU
+            "dml" | "directml" | "auto" | "gpu" => Ep::Dml,
             _ => Ep::Cpu,
         }
     }
@@ -239,6 +267,25 @@ fn builder(ep: Ep, threads: usize) -> Result<ort::session::builder::SessionBuild
     }
 }
 
+/// 建会话：DML 不可用（缺 DirectML.dll / 驱动不支持）时回落 CPU。
+/// 注册 EP 与建会话两个失败点都要兜住，否则 GUI 一旦传 `--ep dml` 整个推理就不可用。
+fn commit_session(ep: Ep, threads: usize, path: &str) -> Result<Session, Box<dyn std::error::Error>> {
+    let first = match builder(ep, threads) {
+        Ok(mut b) => b
+            .commit_from_file(path)
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>),
+        Err(e) => Err(e),
+    };
+    match first {
+        Ok(s) => Ok(s),
+        Err(e) if ep == Ep::Dml => {
+            eprintln!("[vision] DirectML 初始化失败（{e}），回落 CPU: {path}");
+            Ok(builder(Ep::Cpu, threads)?.commit_from_file(path)?)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub struct OcrEngine {
     det: Session,
     rec: Session,
@@ -246,6 +293,10 @@ pub struct OcrEngine {
     det_limit: u32,
     pub last_det_ms: f64,
     pub last_rec_ms: f64,
+    /// 三阶段耗时（毫秒）：预处理 / 推理 / 后处理，供 C# 做每帧耗时分解
+    pub last_prep_ms: f64,
+    pub last_infer_ms: f64,
+    pub last_post_ms: f64,
     pub last_boxes: usize,
     pub last_classes: usize,
     pub last_dims: Vec<usize>,
@@ -253,8 +304,8 @@ pub struct OcrEngine {
 
 impl OcrEngine {
     pub fn new(paths: &ModelPaths, det_limit: u32, threads: usize, ep: Ep) -> Result<OcrEngine, Box<dyn std::error::Error>> {
-        let det = builder(ep, threads)?.commit_from_file(&paths.det)?;
-        let rec = builder(ep, threads)?.commit_from_file(&paths.rec)?;
+        let det = commit_session(ep, threads, &paths.det)?;
+        let rec = commit_session(ep, threads, &paths.rec)?;
         let dict = load_dict(&paths.dict)?;
         Ok(OcrEngine {
             det,
@@ -263,6 +314,9 @@ impl OcrEngine {
             det_limit: det_limit.max(320),
             last_det_ms: 0.0,
             last_rec_ms: 0.0,
+            last_prep_ms: 0.0,
+            last_infer_ms: 0.0,
+            last_post_ms: 0.0,
             last_boxes: 0,
             last_classes: 0,
             last_dims: Vec::new(),
@@ -275,13 +329,22 @@ impl OcrEngine {
 
     /// 全帧/区域 OCR。返回归一化坐标的词块。
     pub fn recognize(&mut self, img: &Bgra<'_>) -> Result<Vec<Word>, Box<dyn std::error::Error>> {
+        // 三阶段累计（秒）：预处理 = det/rec 的前处理与分桶拷贝；推理 = ORT run + 取张量；
+        // 后处理 = DB 后处理 + CTC 解码 + 行聚类排序。
+        let mut prep_s = 0f64;
+        let mut infer_s = 0f64;
+        let mut post_s = 0f64;
         // ---- det ----
         let t_det = Instant::now();
+        let t_prep = Instant::now();
         let (chw, iw, ih, rw, rh) = det_preprocess(img, self.det_limit);
+        prep_s += t_prep.elapsed().as_secs_f64();
+        let t_infer = Instant::now();
         let input = Tensor::<f32>::from_array(([1usize, 3, ih as usize, iw as usize], chw))?;
         let outputs = self.det.run(ort::inputs![input])?;
         let (shape, prob) = outputs[0].try_extract_tensor::<f32>()?;
         let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+        infer_s += t_infer.elapsed().as_secs_f64();
         let (ph, pw) = if dims.len() >= 4 {
             (dims[dims.len() - 2], dims[dims.len() - 1])
         } else {
@@ -291,7 +354,12 @@ impl OcrEngine {
         // 坐标还原按实际缩放后的有效内容区 (rw, rh) 计算，不把右侧/底部 32 对齐补零区算进去
         let scale_x = (img.w as f32 / rw.max(1) as f32) * (iw.max(1) as f32 / pw.max(1) as f32);
         let scale_y = (img.h as f32 / rh.max(1) as f32) * (ih.max(1) as f32 / ph.max(1) as f32);
-        let boxes: Vec<DetBox> = db_postprocess(prob, pw, ph, scale_x, scale_y, 0.3, 3, 1.7);
+        let boxes: Vec<DetBox> = {
+            let t_post = Instant::now();
+            let b = db_postprocess(prob, pw, ph, scale_x, scale_y, 0.3, 3, 1.7);
+            post_s += t_post.elapsed().as_secs_f64();
+            b
+        };
         self.last_det_ms = t_det.elapsed().as_secs_f64() * 1000.0;
         self.last_boxes = boxes.len();
 
@@ -309,7 +377,9 @@ impl OcrEngine {
         }
         let mut items: Vec<Item> = Vec::with_capacity(boxes.len());
         for b in &boxes {
+            let t = Instant::now();
             let (chw, rw) = rec_preprocess(img, b, 48, 320);
+            prep_s += t.elapsed().as_secs_f64();
             if rw < 4 {
                 continue;
             }
@@ -330,6 +400,7 @@ impl OcrEngine {
             while s < end {
                 let n = (end - s).min(8);
                 let bw = bucket as usize;
+                let t_pad = Instant::now();
                 let mut data = vec![0f32; n * 3 * 48 * bw];
                 for i in 0..n {
                     let it = &items[s + i];
@@ -343,6 +414,8 @@ impl OcrEngine {
                         }
                     }
                 }
+                prep_s += t_pad.elapsed().as_secs_f64();
+                let t_run = Instant::now();
                 let input = Tensor::<f32>::from_array(([n, 3usize, 48usize, bw], data))?;
                 let outputs = match self.rec.run(ort::inputs![input]) {
                     Ok(o) => o,
@@ -353,6 +426,7 @@ impl OcrEngine {
                 };
                 let (shape, logits) = outputs[0].try_extract_tensor::<f32>()?;
                 let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+                infer_s += t_run.elapsed().as_secs_f64();
                 if dims.len() < 3 {
                     s += n;
                     continue;
@@ -368,6 +442,7 @@ impl OcrEngine {
                 self.last_classes = classes;
                 self.last_dims = dims.clone();
                 let per_sample = steps * classes;
+                let t_decode = Instant::now();
                 for i in 0..n {
                     let off = i * per_sample;
                     if off + per_sample > logits.len() {
@@ -391,12 +466,14 @@ impl OcrEngine {
                         },
                     ));
                 }
+                post_s += t_decode.elapsed().as_secs_f64();
                 s += n;
             }
             k = end;
         }
 
         self.last_rec_ms = t_rec.elapsed().as_secs_f64() * 1000.0;
+        let t_sort = Instant::now();
         // 分桶批量推理会打乱顺序：按严格全序先按行聚类，再行内按 x 排序
         words.sort_by(|a, b| a.0.center().1.total_cmp(&b.0.center().1));
         let mut start = 0usize;
@@ -416,6 +493,10 @@ impl OcrEngine {
             words[start..end].sort_by(|a, b| a.0.center().0.total_cmp(&b.0.center().0));
             start = end;
         }
+        post_s += t_sort.elapsed().as_secs_f64();
+        self.last_prep_ms = prep_s * 1000.0;
+        self.last_infer_ms = infer_s * 1000.0;
+        self.last_post_ms = post_s * 1000.0;
         Ok(words.into_iter().map(|(_, w)| w).collect())
     }
 }

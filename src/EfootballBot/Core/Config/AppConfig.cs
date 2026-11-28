@@ -658,7 +658,8 @@ public sealed class AppearanceConfig
 /// </summary>
 public sealed class VisionSidecarConfig
 {
-    /// <summary>总开关。勾选后下次开始挂机生效。</summary>
+    /// <summary>总开关。默认关：发布包未随附 vision-svc.exe（Rust CI 只产出 artifact），
+    /// 开启后启动时自检，exe/模型/握手任一失败自动回退进程内实现并留日志。</summary>
     public bool Enabled { get; set; } = false;
 
     /// <summary>vision-svc.exe 路径；空 = 自动查找（程序目录 / 开发期 rust/bin）。</summary>
@@ -676,12 +677,16 @@ public sealed class VisionSidecarConfig
     /// <summary>是否用 sidecar 接管画面捕获（关闭则只用它的推理能力）。</summary>
     public bool UseForCapture { get; set; } = true;
 
-    /// <summary>是否用 sidecar 跑 YOLO 检测。实测 CPU 下侧车比进程内慢（313ms vs 131ms），默认关；
-    /// 等 GPU EP 可用后再打开才有意义。</summary>
-    public bool UseForYolo { get; set; } = false;
+    /// <summary>是否用 sidecar 跑 YOLO 检测。默认 true：用户一旦勾上「交给 vision-svc」，
+    /// 检测也一起走侧车（不再需要第二个开关）。实测（1280x720 同帧多次均值）侧车往返 23~31ms、
+    /// 纯推理 15~24ms，进程内 40~66ms。sidecar 不可用时 PerceptionPipeline 自动回退进程内。</summary>
+    public bool UseForYolo { get; set; } = true;
 
     /// <summary>把 sidecar 的 stdout/stderr 也打进日志（排障用）。</summary>
     public bool Verbose { get; set; } = false;
+
+    /// <summary>推理执行后端："cpu"（默认）/ "auto"（优先 DirectML，失败自动回落 CPU）/ "dml"。</summary>
+    public string Ep { get; set; } = "cpu";
 }
 
 public sealed class AppConfig
@@ -705,8 +710,10 @@ public sealed class AppConfig
 
     public string Theme { get; set; } = "Obsidian"; // Obsidian / Silver / Violet / Emerald / Crimson
     /// <summary>OCR 识别引擎：SimdPaddle（纯托管 PP-OCR，默认）/ RapidV6（ONNX Runtime CPU）/
-    /// UnlimitedOcr（外部 VLM 服务，HTTP 接入）。旧值 Windows(1)=已删除的 Windows 内置 OCR，
-    /// 读取后按 SimdPaddle 处理。下次启动挂机生效。</summary>
+    /// Sidecar（Rust vision-svc）/ UnlimitedOcr（外部 VLM 服务，HTTP 接入）。
+    /// 实测侧车 OCR 往返约 160ms（SimdPaddle 约 190ms）但文字质量更差（逐条一致率约 12%），
+    /// 故默认仍用 SimdPaddle；需要时可在设置里手动切 Sidecar。
+    /// 旧值 Windows(1)=已删除的 Windows 内置 OCR，读取后按 SimdPaddle 处理。下次启动挂机生效。</summary>
     public OcrEngineKind OcrEngine { get; set; } = OcrEngineKind.SimdPaddle;
 
     /// <summary>Unlimited-OCR 外部服务配置（仅 OcrEngine=UnlimitedOcr 时使用）。</summary>
