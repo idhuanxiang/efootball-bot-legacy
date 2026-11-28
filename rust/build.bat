@@ -18,6 +18,15 @@ rem %PATH% may contain parentheses (e.g. Chinese install dirs) and breaks if ( )
 for /f "delims=" %%S in ('rustc --print sysroot') do set "SYSROOT=%%S"
 set "PATH=%PATH%;%SYSROOT%\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained"
 
+rem dlltool itself shells out to "as" (assembler) to build the .lib, and
+rem rust-mingw's self-contained dir does NOT ship as.exe -- a clean target dir
+rem then dies with "dlltool could not create import library ... CreateProcess".
+rem Prepend a real MinGW binutils dir when one can be found (WinGet WinLibs /
+rem MSYS2 / a PATH-provided gcc); otherwise the build would need a warm target.
+for /d %%P in ("%LOCALAPPDATA%\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.*") do if exist "%%~P\mingw64\bin\as.exe" set "PATH=%%~P\mingw64\bin;%PATH%"
+if exist "C:\msys64\mingw64\bin\as.exe" set "PATH=C:\msys64\mingw64\bin;%PATH%"
+where gcc >nul 2>&1 && for /f "delims=" %%G in ('where gcc') do if exist "%%~dpG\as.exe" set "PATH=%%~dpG;%PATH%"
+
 where cargo >nul 2>&1
 if errorlevel 1 (
     echo ERROR: cargo not found. Install Rust: https://rustup.rs
