@@ -106,10 +106,6 @@ public sealed class BotEngine : IDisposable
         _cfg.Timing.TapGapMs = next.Timing.TapGapMs;
         _cfg.Timing.DpadHoldMs = next.Timing.DpadHoldMs;
         _cfg.Timing.OcrIntervalMs = next.Timing.OcrIntervalMs;
-        _cfg.Timing.PageTimeoutS = next.Timing.PageTimeoutS;
-        _cfg.Timing.LoadingTimeoutS = next.Timing.LoadingTimeoutS;
-        _cfg.Timing.MatchTimeoutMin = next.Timing.MatchTimeoutMin;
-        _cfg.Timing.ResultAKeyCount = next.Timing.ResultAKeyCount;
         _cfg.Timing.HumanJitterMs = next.Timing.HumanJitterMs;
         _cfg.Timing.IdleTapMinMs = next.Timing.IdleTapMinMs;
         _cfg.Timing.IdleTapMaxMs = next.Timing.IdleTapMaxMs;
@@ -1566,7 +1562,9 @@ public sealed class BotEngine : IDisposable
 
         bool wantOcr = req.WantOcr && _cfg.OcrEngine == OcrEngineKind.Sidecar;
         bool wantDetect = req.WantDetect && _cfg.Yolo.Enabled && _cfg.VisionSidecar.UseForYolo;
-        var r = await client.ObserveAsync(frame, fromCapture: true, wantOcr, wantDetect, req.Masks, ct)
+        // 指纹只在 OCR 到期那一轮才有用（静帧去重）；其余轮次让侧车跳过全帧扫描。
+        var r = await client.ObserveAsync(frame, fromCapture: true, wantOcr, wantDetect, req.Masks,
+                wantHash: req.WantOcr, ct)
             .ConfigureAwait(false);
         if (r is null) return null;
 
@@ -2241,11 +2239,11 @@ public sealed class BotEngine : IDisposable
         }
         // 比赛画面（OCR 零词 + YOLO 零框）文字密度天然为零——全帧 OCR 是观察循环里最大
         // 单项 CPU，比赛中基本全浪费（比赛判定靠角区探针 + YOLO，见下方注释）。上一轮感知
-        // 为全空时把 OCR 间隔放宽 3 倍（≤5s 封顶）：文字/按钮一出现（弹窗、终场、回菜单）
-        // 下一轮立刻恢复常规节奏，最多慢一轮。
+        // 为全空时把 OCR 间隔放宽 3 倍，但封顶 2.5s：纯文字弹窗没有 YOLO 框可提前触发，
+        // 旧上限 5s 会让它最多晚 5 秒才被识别；YOLO 一出现框，下一轮立刻恢复常规节奏。
         int ocrIntervalMs = forceOcr ? 0 : _cfg.Timing.OcrIntervalMs;
         if (!forceOcr && _lastObs is { } prev && prev.Ocr.Words.Count == 0 && prev.Detections.Count == 0)
-            ocrIntervalMs = Math.Min(ocrIntervalMs * 3, 5000);
+            ocrIntervalMs = Math.Min(ocrIntervalMs * 3, 2500);
         var res = await Observation.ObserveAsync(ct, ocrIntervalMs);
         var f = res.Frame;
         var ocr = res.Ocr;

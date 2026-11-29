@@ -407,6 +407,45 @@ struct Shared {
     yolo: Mutex<Option<infer::YoloEngine>>,
 }
 
+/// ocr / detect / observe 共用的取帧逻辑：src=capture 优先读帧环，否则读上传帧；
+/// 都没有时退回捕获线程留下的 last（拷贝一份，避免推理期间占着锁）。
+fn resolve_snapshot(
+    shared: &Shared,
+    from_capture: bool,
+    up_seq: Option<u64>,
+) -> Option<(Vec<u8>, u32, u32, u32)> {
+    let from_ring: Option<(Vec<u8>, u32, u32, u32)> = if from_capture {
+        let mut g = shared.ring.lock().unwrap();
+        g.as_mut().and_then(|r| r.read_latest())
+    } else {
+        None
+    };
+    let up_name = shared.up.lock().unwrap().clone();
+    let uploaded: Option<(Vec<u8>, u32, u32, u32)> = if from_capture || up_name.is_empty() {
+        None
+    } else {
+        let mut guard = shared.up_reader.lock().unwrap();
+        if guard.is_none() {
+            if let Ok(r) = shm::FrameRingReader::open(&up_name) {
+                *guard = Some(r);
+            }
+        }
+        guard.as_mut().and_then(|r| r.read(up_seq.unwrap_or(0)))
+    };
+    if up_seq.is_some() && !from_capture {
+        uploaded
+    } else {
+        from_ring.or(uploaded).or_else(|| {
+            shared
+                .last
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|s| (s.bgra.clone(), s.w, s.h, s.stride))
+        })
+    }
+}
+
 /// 让 ort 找到 onnxruntime.dll：环境变量优先，其次 exe 同级、models 同级、仓库 .NET 输出目录。
 /// ORT 线程数：实机 8 最好（>8 会因 SMT 过度订阅明显变慢：实测 16 线程 2.2s vs 8 线程 0.58s）。
 fn ocr_threads() -> usize {
@@ -832,43 +871,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                         // src=capture：直接用 sidecar 刚捕获的帧（省一次上传拷贝）；
                         // 否则用 C# 上传的帧（任意 FrameData / 裁切块），再退回最近捕获帧
                         let from_capture = msg.src.as_deref() == Some("capture");
-                        // src=capture：直接读 sidecar 自己帧环里的最新帧（零上传、零额外快照）
-                        let from_ring: Option<(Vec<u8>, u32, u32, u32)> = if from_capture {
-                            let mut g = shared.ring.lock().unwrap();
-                            g.as_mut().and_then(|r| r.read_latest())
-                        } else {
-                            None
-                        };
-                        let uploaded: Option<(Vec<u8>, u32, u32, u32)> = if from_capture {
-                            None
-                        } else {
-                            let up_name = shared.up.lock().unwrap().clone();
-                            if up_name.is_empty() {
-                                None
-                            } else {
-                                let mut guard = shared.up_reader.lock().unwrap();
-                                if guard.is_none() {
-                                    match shm::FrameRingReader::open(&up_name) {
-                                        Ok(r) => *guard = Some(r),
-                                        Err(_) => {}
-                                    }
-                                }
-                                guard.as_mut().and_then(|r| r.read(msg.up_seq.unwrap_or(0)))
-                            }
-                        };
-                        let snap = if msg.up_seq.is_some() && !from_capture {
-                            uploaded
-                        } else {
-                            match from_ring.or(uploaded) {
-                                Some((bgra, w, h, stride)) => Some((bgra, w, h, stride)),
-                                None => shared
-                                    .last
-                                    .lock()
-                                    .unwrap()
-                                    .clone()
-                                    .map(|s| (s.bgra.clone(), s.w, s.h, s.stride)),
-                            }
-                        };
+                        let snap = resolve_snapshot(&shared, from_capture, msg.up_seq);
                         shared.want_frames.store(true, Ordering::Relaxed);
                         match snap {
                             None => {
@@ -925,33 +928,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                     let t = Instant::now();
                     let dir = shared.models_dir.lock().unwrap().clone();
                     let from_capture = msg.src.as_deref() == Some("capture");
-                    let from_ring: Option<(Vec<u8>, u32, u32, u32)> = if from_capture {
-                        let mut g = shared.ring.lock().unwrap();
-                        g.as_mut().and_then(|r| r.read_latest())
-                    } else {
-                        None
-                    };
-                    let snap = {
-                        let up_name = shared.up.lock().unwrap().clone();
-                        let uploaded: Option<(Vec<u8>, u32, u32, u32)> = if from_capture || up_name.is_empty() {
-                            None
-                        } else {
-                            let mut guard = shared.up_reader.lock().unwrap();
-                            if guard.is_none() {
-                                if let Ok(r) = shm::FrameRingReader::open(&up_name) {
-                                    *guard = Some(r);
-                                }
-                            }
-                            guard.as_mut().and_then(|r| r.read(msg.up_seq.unwrap_or(0)))
-                        };
-                        if msg.up_seq.is_some() && !from_capture {
-                            uploaded
-                        } else {
-                            from_ring.or(uploaded).or_else(|| {
-                                shared.last.lock().unwrap().clone().map(|s| (s.bgra.clone(), s.w, s.h, s.stride))
-                            })
-                        }
-                    };
+                    let snap = resolve_snapshot(&shared, from_capture, msg.up_seq);
                     match (snap, dir.is_empty()) {
                         (None, _) => {
                             let reason = if msg.up_seq.is_some() && !from_capture {
@@ -1038,39 +1015,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                     let want_ocr = msg.ocr.unwrap_or(false);
                     let want_detect = msg.detect.unwrap_or(false);
                     let from_capture = msg.src.as_deref() == Some("capture");
-                    let from_ring: Option<(Vec<u8>, u32, u32, u32)> = if from_capture {
-                        let mut g = shared.ring.lock().unwrap();
-                        g.as_mut().and_then(|r| r.read_latest())
-                    } else {
-                        None
-                    };
-                    let snap = {
-                        let up_name = shared.up.lock().unwrap().clone();
-                        let uploaded: Option<(Vec<u8>, u32, u32, u32)> =
-                            if from_capture || up_name.is_empty() {
-                                None
-                            } else {
-                                let mut guard = shared.up_reader.lock().unwrap();
-                                if guard.is_none() {
-                                    if let Ok(r) = shm::FrameRingReader::open(&up_name) {
-                                        *guard = Some(r);
-                                    }
-                                }
-                                guard.as_mut().and_then(|r| r.read(msg.up_seq.unwrap_or(0)))
-                            };
-                        if msg.up_seq.is_some() && !from_capture {
-                            uploaded
-                        } else {
-                            from_ring.or(uploaded).or_else(|| {
-                                shared
-                                    .last
-                                    .lock()
-                                    .unwrap()
-                                    .clone()
-                                    .map(|s| (s.bgra.clone(), s.w, s.h, s.stride))
-                            })
-                        }
-                    };
+                    let snap = resolve_snapshot(&shared, from_capture, msg.up_seq);
                     shared.want_frames.store(true, Ordering::Relaxed);
                     match snap {
                         None => {
@@ -1082,14 +1027,23 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                             conn.send(&Msg::err(id, reason).to_line())?;
                         }
                         Some(s) => {
-                            let t_hash = Instant::now();
-                            let masks = msg.mask.clone().unwrap_or_default();
-                            let hash = fnv1a_frame_hash(&s.0, s.1, s.2, s.3, &masks);
-                            let hash_ms = t_hash.elapsed().as_secs_f64() * 1000.0;
+                            let want_hash = msg.want_hash.unwrap_or(true);
+                            let (hash, hash_ms) = if want_hash {
+                                let t_hash = Instant::now();
+                                let masks = msg.mask.clone().unwrap_or_default();
+                                let h = fnv1a_frame_hash(&s.0, s.1, s.2, s.3, &masks);
+                                (Some(h), t_hash.elapsed().as_secs_f64() * 1000.0)
+                            } else {
+                                (None, 0.0)
+                            };
                             let img = preproc::Bgra { data: &s.0, w: s.1, h: s.2, stride: s.3 };
                             let mut words: Option<Vec<proto::Word>> = None;
                             let mut boxes: Option<Vec<proto::Detection>> = None;
-                            let mut info = format!("hash {hash_ms:.1}ms");
+                            let mut info = if want_hash {
+                                format!("hash {hash_ms:.1}ms")
+                            } else {
+                                "hash skipped".to_string()
+                            };
                             let mut prep_ms = 0.0f64;
                             let mut infer_ms = 0.0f64;
                             let mut post_ms = 0.0f64;
@@ -1252,7 +1206,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                                 ev.prep_ms = Some(prep_ms);
                                 ev.infer_ms = Some(infer_ms);
                                 ev.post_ms = Some(post_ms);
-                                ev.hash = Some(hash);
+                                ev.hash = hash;
                                 ev.w = Some(s.1);
                                 ev.h = Some(s.2);
                                 ev.text = Some(info);

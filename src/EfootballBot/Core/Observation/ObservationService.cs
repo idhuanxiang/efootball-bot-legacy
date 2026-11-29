@@ -655,8 +655,8 @@ public readonly record struct SidecarObserveRequest(
     bool WantOcr, bool WantDetect, IReadOnlyList<OcrMaskRect>? Masks);
 
 /// <summary>
-/// observe 结果：<see cref="Hash"/> 必填；<see cref="DetectDone"/> = false 表示这一轮检测
-/// 没走侧车（缓存无效，调用方仍应自行检测）。
+/// observe 结果：<see cref="Hash"/> 只在请求指纹时有意义（OCR 未到期的轮次为 0，调用方不应使用）；
+/// <see cref="DetectDone"/> = false 表示这一轮检测没走侧车（缓存无效，调用方仍应自行检测）。
 /// </summary>
 public sealed record SidecarObserveResult(
     ulong Hash,

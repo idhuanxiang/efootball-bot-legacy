@@ -97,6 +97,10 @@ pub struct Msg {
     /// 帧指纹时跳过的区域（归一化 x0/y0/x1/y1，最多 16 个）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mask: Option<Vec<[f32; 4]>>,
+    /// 请求开关：是否计算帧指纹（缺省 true）。OCR 未到期的轮次不需要指纹，
+    /// 关掉可省一次全帧扫描。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub want_hash: Option<bool>,
     /// observe 响应：与 C# ObservationService.HashBgra 同算法的 FNV-1a 64 指纹
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash: Option<u64>,

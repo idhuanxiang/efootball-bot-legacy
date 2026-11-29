@@ -23,10 +23,6 @@ public sealed class TimingConfig
     public int TapGapMs { get; set; } = 220;        // 按键间隔
     public int DpadHoldMs { get; set; } = 140;
     public int OcrIntervalMs { get; set; } = 900;   // 屏幕识别间隔
-    public int PageTimeoutS { get; set; } = 45;     // 单页面最长等待
-    public int LoadingTimeoutS { get; set; } = 120;
-    public int MatchTimeoutMin { get; set; } = 30;  // 单场比赛最长等待（实测整场约20~25分钟）
-    public int ResultAKeyCount { get; set; } = 24;  // 结算页连按 A 的次数
     public int HumanJitterMs { get; set; } = 90;    // 随机人为抖动
     // 非必须立即的连点（比赛中挂机按 A、赛后弹窗确认）使用闭区间随机等待，降低行为机械感
     public int IdleTapMinMs { get; set; } = 1000;

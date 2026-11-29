@@ -68,6 +68,8 @@ public sealed class VisionMsg
     [JsonPropertyName("detect")] public bool? Detect { get; set; }
     /// <summary>帧指纹时跳过的归一化区域 [x0,y0,x1,y1]。</summary>
     [JsonPropertyName("mask")] public float[][]? Mask { get; set; }
+    /// <summary>请求开关：是否计算帧指纹（缺省 true；OCR 未到期时可关掉省一次全帧扫描）。</summary>
+    [JsonPropertyName("want_hash")] public bool? WantHash { get; set; }
     /// <summary>observe 响应：FNV-1a 64 帧指纹。</summary>
     [JsonPropertyName("hash")] public ulong? Hash { get; set; }
     // —— 区域（ocr/detect 请求，归一化 [x,y,w,h]）——

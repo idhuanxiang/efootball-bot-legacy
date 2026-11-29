@@ -35,6 +35,14 @@ public sealed record SidecarObservation(
 public sealed class VisionSidecarClient : IAsyncDisposable
 {
     public const uint ExpectedProtocolVersion = 1;
+
+    // 观察类命令的超时：侧车单线程按序处理，正常 OCR 200ms 量级、检测 30ms 量级。
+    // 60s 会让一次卡死拖住整轮挂机，这里只给足以覆盖模型冷启动/系统卡顿的余量，
+    // 超时后由调用方回退进程内链路（init/模型加载仍保留更长超时）。
+    private const int ObserveTimeoutMs = 15_000;
+    private const int OcrTimeoutMs = 15_000;
+    private const int DetectTimeoutMs = 10_000;
+
     private readonly Process _proc;
     private readonly NamedPipeServerStream _pipe;
     private readonly StreamReader _reader;
@@ -238,7 +246,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
         VisionMsg reply;
         if (fromCapture)
         {
-            reply = await SendAsync(new VisionMsg { Cmd = "ocr", Src = "capture" }, 60000, ct).ConfigureAwait(false);
+            reply = await SendAsync(new VisionMsg { Cmd = "ocr", Src = "capture" }, OcrTimeoutMs, ct).ConfigureAwait(false);
         }
         else
         {
@@ -252,7 +260,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
                     _up ??= new UploadFrameRing($"Local\\EfootballVision-up-{PipeName}", 3840, 2160);
                     seq = _up.Publish(frame);
                 }
-                reply = await SendAsync(new VisionMsg { Cmd = "ocr", UpSeq = (ulong)seq }, 60000, ct).ConfigureAwait(false);
+                reply = await SendAsync(new VisionMsg { Cmd = "ocr", UpSeq = (ulong)seq }, OcrTimeoutMs, ct).ConfigureAwait(false);
             }
             finally
             {
@@ -280,7 +288,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
         VisionMsg reply;
         if (fromCapture)
         {
-            reply = await SendAsync(new VisionMsg { Cmd = "detect", Src = "capture" }, 60000, ct).ConfigureAwait(false);
+            reply = await SendAsync(new VisionMsg { Cmd = "detect", Src = "capture" }, DetectTimeoutMs, ct).ConfigureAwait(false);
         }
         else
         {
@@ -294,7 +302,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
                     _up ??= new UploadFrameRing($"Local\\EfootballVision-up-{PipeName}", 3840, 2160);
                     seq = _up.Publish(frame);
                 }
-                reply = await SendAsync(new VisionMsg { Cmd = "detect", UpSeq = (ulong)seq }, 60000, ct).ConfigureAwait(false);
+                reply = await SendAsync(new VisionMsg { Cmd = "detect", UpSeq = (ulong)seq }, DetectTimeoutMs, ct).ConfigureAwait(false);
             }
             finally
             {
@@ -314,11 +322,12 @@ public sealed class VisionSidecarClient : IAsyncDisposable
     /// <summary>
     /// 合并观察：一次往返返回帧指纹 +（可选）OCR 与 YOLO。
     /// 帧来源与原 ocr/detect 一致（<paramref name="fromCapture"/> = 直接用侧车刚捕获的帧）。
+    /// <paramref name="wantHash"/> 为 false 时侧车不扫指纹（OCR 未到期时省一次全帧扫描）。
     /// 失败返回 null（调用方回退旧链路），不在这里抛异常。
     /// </summary>
     public async Task<SidecarObservation?> ObserveAsync(
         FrameData frame, bool fromCapture, bool wantOcr, bool wantDetect,
-        IReadOnlyList<OcrMaskRect>? masks, CancellationToken ct = default)
+        IReadOnlyList<OcrMaskRect>? masks, bool wantHash = true, CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
         var maskArr = masks is { Count: > 0 }
@@ -336,7 +345,8 @@ public sealed class VisionSidecarClient : IAsyncDisposable
                 Ocr = wantOcr,
                 Detect = wantDetect,
                 Mask = maskArr,
-            }, 60000, ct).ConfigureAwait(false);
+                WantHash = wantHash,
+            }, ObserveTimeoutMs, ct).ConfigureAwait(false);
         }
         else
         {
@@ -357,16 +367,22 @@ public sealed class VisionSidecarClient : IAsyncDisposable
                     Ocr = wantOcr,
                     Detect = wantDetect,
                     Mask = maskArr,
-                }, 60000, ct).ConfigureAwait(false);
+                    WantHash = wantHash,
+                }, ObserveTimeoutMs, ct).ConfigureAwait(false);
             }
             finally
             {
                 _uploadRpcGate.Release();
             }
         }
-        if (reply.Ev == "error" || reply.Hash is null)
+        if (reply.Ev == "error")
         {
-            LastObserveError = reply.Text ?? "observe 无指纹返回";
+            LastObserveError = reply.Text ?? "observe 失败";
+            return null;
+        }
+        if (reply.Hash is null && wantHash)
+        {
+            LastObserveError = "observe 无指纹返回";
             return null;
         }
         LastObserveError = null;
@@ -377,7 +393,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
             .Select(b => (b.C, b.S, b.X, b.Y, b.W, b.H))
             .ToList();
         return new SidecarObservation(
-            reply.Hash.Value,
+            reply.Hash ?? 0,
             words,
             boxes,
             new StageTiming(sw.Elapsed.TotalMilliseconds,

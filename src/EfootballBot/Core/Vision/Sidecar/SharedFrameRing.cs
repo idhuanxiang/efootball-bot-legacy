@@ -16,7 +16,6 @@ public sealed class SharedFrameRing : IDisposable
 
     private readonly MemoryMappedFile _mmf;
     private readonly MemoryMappedViewAccessor _view;
-    private byte[] _buf = Array.Empty<byte>();
     private ulong _lastSeq;
 
     public string Name { get; }
@@ -83,30 +82,30 @@ public sealed class SharedFrameRing : IDisposable
 
             long needLong = (long)stride * h;
             if (needLong <= 0 || needLong > SlotBytes || needLong > int.MaxValue) { Misses++; return false; }
-            var need = (int)needLong;
-            if (_buf.Length != need) _buf = new byte[need];
 
             var ts = (long)_view.ReadUInt64(OffTs);
             var slot = (long)((seq / 2) % (ulong)SlotCount);
-            _view.ReadArray(HeaderBytes + slot * SlotBytes, _buf, 0, need);
-
-            Thread.MemoryBarrier();
-            if (_view.ReadUInt64(OffSeq) != seq) continue; // 写者翻页了，重读
-
-            _lastSeq = seq;
-            // 拷贝一份交给下游：FrameData 会被 OCR/预览并发持有，不能复用 _buf
             var rowBytes = w * 4;
             var packedLen = rowBytes * h;
+            var basePos = HeaderBytes + slot * SlotBytes;
+
+            // 直接读进最终缓冲：旧实现先读 _buf 再整块拷一份，同一帧白拷两遍，
+            // 且每帧多押一个 3.7MB 的临时数组。行对齐不一致时按行读，同样只有一次拷贝。
             var copy = new byte[packedLen];
             if (stride == rowBytes)
             {
-                Buffer.BlockCopy(_buf, 0, copy, 0, packedLen);
+                _view.ReadArray(basePos, copy, 0, packedLen);
             }
             else
             {
                 for (var y = 0; y < h; y++)
-                    Buffer.BlockCopy(_buf, y * stride, copy, y * rowBytes, rowBytes);
+                    _view.ReadArray(basePos + (long)y * stride, copy, y * rowBytes, rowBytes);
             }
+
+            Thread.MemoryBarrier();
+            if (_view.ReadUInt64(OffSeq) != seq) continue; // 写者翻页了，丢弃本次重读
+
+            _lastSeq = seq;
             frame = new Capture.FrameData(copy, w, h, ts);
             Reads++;
             return true;

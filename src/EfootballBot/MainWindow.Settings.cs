@@ -191,7 +191,7 @@ public partial class MainWindow
             : health is { Usable: false } h
                 ? $"上次自检未通过：{h.Reason}（已回退进程内）"
                 : health is { Usable: true }
-                    ? "自检通过（上次已用 vision-svc）"
+                    ? "自检通过（exe/模型齐全，开始挂机时验证出帧）"
                     : sidecarExe is null
                         ? @"未找到 vision-svc.exe（rust\build.bat 构建后放到程序目录）"
                         : "已就绪（开始挂机时自检）";
