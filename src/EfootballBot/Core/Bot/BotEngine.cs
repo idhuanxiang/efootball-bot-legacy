@@ -1327,6 +1327,9 @@ public sealed class BotEngine : IDisposable
         try
         {
             _parker.Start(win.Handle, _parkTarget);
+            // 重新停靠是一次新的尝试：上一次「看不见屏外窗口」的结论不适用于新窗口/新链路，
+            // 否则重启游戏后停靠直接黑屏、兜底却已被判定用过一次，又要整夜空转。
+            _parkingBlindUnparked = false;
             LogInternal("[跳过普通比赛] 重启失败但游戏仍在，已恢复后台停靠看门狗", LogLevel.Info);
         }
         catch (Exception ex)
@@ -1435,6 +1438,9 @@ public sealed class BotEngine : IDisposable
             try
             {
                 _parker.Start(win.Handle, _parkTarget);
+                // 新窗口 = 新的一次尝试：捕获链路与窗口都是新的，兜底预算要重置
+                //（否则上一轮判定"看不见屏外窗口"会一直生效到本次运行结束）。
+                _parkingBlindUnparked = false;
                 if (!_parker.IsParked)
                     LogInternal("[跳过普通比赛] 游戏已重启，但后台停靠未生效——窗口会留在屏幕上" +
                         "（独占全屏模式下无法移出，请在游戏内改为无边框窗口）", LogLevel.Warn);
