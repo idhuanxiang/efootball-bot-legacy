@@ -184,7 +184,7 @@ public partial class MainWindow
     private void RefreshVisionSidecarState()
     {
         bool enabled = ChkVisionSidecar.IsChecked == true;
-        var sidecarExe = EfootballBot.Core.Vision.Sidecar.VisionSidecarLocator.Locate(_cfg.VisionSidecar.ExePath);
+        var sidecarExe = EfootballBot.Core.Vision.Sidecar.SidecarInstaller.Resolve(_cfg.VisionSidecar.ExePath);
         var health = EfootballBot.Core.Vision.Sidecar.VisionSidecarSelfCheck.Health;
         TxtVisionSidecarState.Text = !enabled
             ? "已关闭（捕获/检测走进程内）"
@@ -193,20 +193,20 @@ public partial class MainWindow
                 : health is { Usable: true }
                     ? "自检通过（exe/模型齐全，开始挂机时验证出帧）"
                     : sidecarExe is null
-                        ? "未找到 vision-svc.exe（完整包会在勾选时自动释放；本地构建请先 cargo build）"
+                        ? EfootballBot.Core.Vision.Sidecar.SidecarInstaller.LastError is { } err
+                            ? $"侧车释放失败：{err}"
+                            : EfootballBot.Core.Vision.Sidecar.SidecarInstaller.IsEmbedded
+                                ? "侧车未就绪（勾选后会自动释放，失败请看日志）"
+                                : "未找到 vision-svc.exe（本地构建请先 cargo build，或使用完整包）"
                         : "已就绪（开始挂机时自检）";
     }
 
     private void ChkVisionSidecar_Changed(object sender, RoutedEventArgs e)
     {
         if (_loadingConfig || _cfg is null || TxtVisionSidecarState is null) return;
-        // 勾上时释放内嵌侧车（1MB 级，瞬间完成），并清掉上次自检结论，避免一直显示「未通过」
+        // 勾上时清掉上次自检结论（下一步 Refresh 会把内嵌侧车按需释放出来）
         if (ChkVisionSidecar.IsChecked == true)
-        {
-            if (EfootballBot.Core.Vision.Sidecar.VisionSidecarLocator.Locate(_cfg.VisionSidecar.ExePath) is null)
-                EfootballBot.Core.Vision.Sidecar.SidecarInstaller.EnsureInstalled();
             EfootballBot.Core.Vision.Sidecar.VisionSidecarSelfCheck.Reset();
-        }
         RefreshVisionSidecarState();
     }
 

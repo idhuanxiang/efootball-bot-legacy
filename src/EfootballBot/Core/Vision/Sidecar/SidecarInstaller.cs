@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Security.Cryptography;
 
 namespace EfootballBot.Core.Vision.Sidecar;
 
@@ -18,39 +19,68 @@ public static class SidecarInstaller
     public static bool IsEmbedded =>
         typeof(SidecarInstaller).Assembly.GetManifestResourceInfo(ResourceName) is not null;
 
+    /// <summary>最近一次释放失败的原因（供自检/设置页展示），成功时为 null。</summary>
+    public static string? LastError { get; private set; }
+
     /// <summary>
-    /// 确保 <c>data\vision\vision-svc.exe</c> 存在并返回路径；未内嵌或写入失败返回 null。
-    /// 已存在且大小一致直接复用（侧车可能正在运行，避免覆盖锁文件）。
+    /// 解析要执行的侧车路径：配置指定且存在 → 用它；否则内嵌副本（必要时刷新）→ 目录候选。
+    /// </summary>
+    public static string? Resolve(string? configured)
+    {
+        if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured)) return configured;
+        return EnsureInstalled() ?? VisionSidecarLocator.Locate(null);
+    }
+
+    /// <summary>
+    /// 确保 <c>data\vision\vision-svc.exe</c> 与内嵌资源一致并返回路径；未内嵌或写入失败返回 null。
+    /// 按 SHA256 比对（不是文件长度）：升级主程序后旧侧车会被替换，同长度的篡改/损坏也会被纠正。
+    /// 侧车正在运行时文件被锁，本次沿用旧文件，下次启动再替换。
     /// </summary>
     public static string? EnsureInstalled()
     {
+        LastError = null;
         try
         {
-            var asm = typeof(SidecarInstaller).Assembly;
-            using var res = asm.GetManifestResourceStream(ResourceName);
+            using var res = typeof(SidecarInstaller).Assembly.GetManifestResourceStream(ResourceName);
             if (res is null) return null;
+
+            using var mem = new MemoryStream();
+            res.CopyTo(mem);
+            var embedded = mem.ToArray();
+            var embeddedHash = Sha256(embedded);
 
             var dir = Path.Combine(EfootballBot.Core.System.AppPaths.DataDir, "vision");
             var dst = Path.Combine(dir, "vision-svc.exe");
-            if (File.Exists(dst) && new FileInfo(dst).Length == res.Length) return dst;
+            if (File.Exists(dst) && Sha256(dst) == embeddedHash) return dst;
 
             Directory.CreateDirectory(dir);
             var tmp = dst + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            using (var fs = File.Create(tmp)) res.CopyTo(fs);
             try
             {
-                File.Move(tmp, dst, overwrite: true);
+                File.WriteAllBytes(tmp, embedded);
+                try
+                {
+                    File.Move(tmp, dst, overwrite: true);
+                }
+                catch (IOException)
+                {
+                    // 旧版本侧车进程还锁着目标文件：本次先用旧文件，下次启动再替换
+                }
             }
-            catch (IOException)
+            finally
             {
-                // 旧版本侧车进程还锁着目标文件：本次先用旧文件，下次启动再替换
-                try { File.Delete(tmp); } catch { }
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
             }
             return File.Exists(dst) ? dst : null;
         }
-        catch
+        catch (Exception ex)
         {
+            LastError = ex.Message;
             return null;
         }
     }
+
+    private static string Sha256(byte[] data) => Convert.ToHexString(SHA256.HashData(data));
+
+    private static string Sha256(string path) => Sha256(File.ReadAllBytes(path));
 }

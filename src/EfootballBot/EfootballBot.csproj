@@ -132,6 +132,12 @@
                       Condition="'$(SidecarExe)' != '' and Exists('$(SidecarExe)')" />
   </ItemGroup>
 
+  <!-- 传了 SidecarExe 却指错路径时直接失败：否则会静默跳过内嵌，发出一个"勾了也没用"的包 -->
+  <Target Name="EnsureSidecarExe" BeforeTargets="BeforeBuild">
+    <Error Condition="'$(SidecarExe)' != '' and !Exists('$(SidecarExe)')"
+           Text="SidecarExe 指定的侧车不存在：$(SidecarExe)" />
+  </Target>
+
   <ItemGroup>
     <!-- 更新日志（仓库根 CHANGELOG.md）内嵌进程序集：更新页的「更新日志」模块要能离线翻看
          全部历史版本，不能依赖联网拉 GitHub（国内常被墙）。发版流程本就要求先写 CHANGELOG，

@@ -104,12 +104,14 @@ public sealed class VisionSidecarClient : IAsyncDisposable
     public static async Task<VisionSidecarClient> StartAsync(
         VisionSidecarConfig cfg, nint hwnd, int width, int height, CancellationToken ct = default)
     {
-        // 官方包自带内嵌侧车：未找到时先释放到 data\vision（本地开发构建没有内嵌资源则返回 null）
-        var exe = VisionSidecarLocator.Locate(cfg.ExePath) ?? SidecarInstaller.EnsureInstalled();
+        // 官方包自带内嵌侧车：优先解析配置路径，其次是内嵌副本（按哈希保证与本版一致）
+        var exe = SidecarInstaller.Resolve(cfg.ExePath);
         if (exe is null)
         {
             throw new FileNotFoundException(
-                "找不到 vision-svc.exe（官方完整包会自动释放；本地构建请先 cargo build --release，或在配置 VisionSidecar.ExePath 指定路径）");
+                SidecarInstaller.LastError is { } err
+                    ? $"侧车释放失败：{err}"
+                    : "找不到 vision-svc.exe（官方完整包会自动释放；本地构建请先 cargo build --release，或在配置 VisionSidecar.ExePath 指定路径）");
         }
 
         var pipeName = $"EfootballBot-Vision-{Guid.NewGuid():N}";
@@ -547,6 +549,8 @@ public static class SidecarModelLocator
         {
             Path.Combine(AppPaths.ExeDir, "models"),
             Path.Combine(AppContext.BaseDirectory, "models"),
+            // 瘦身包（ExternalModels）按需下载的模型落在 data\models，侧车也要能找到
+            Path.Combine(AppPaths.DataDir, "models"),
         };
         var dir = new DirectoryInfo(AppPaths.ExeDir);
         for (var i = 0; i < 8 && dir is not null; i++, dir = dir.Parent)

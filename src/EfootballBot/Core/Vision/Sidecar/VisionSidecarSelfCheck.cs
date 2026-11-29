@@ -51,10 +51,12 @@ public static class VisionSidecarSelfCheck
     private static SidecarHealth Probe(VisionSidecarConfig cfg, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        // 官方包内嵌侧车：先释放再用，保证从旧版本升级过来、开关一直是开的用户也能直接用
-        var exe = VisionSidecarLocator.Locate(cfg.ExePath) ?? SidecarInstaller.EnsureInstalled();
+        // 官方包内嵌侧车：每次自检都按哈希核对并必要时刷新，升级后不会一直跑旧二进制
+        var exe = SidecarInstaller.Resolve(cfg.ExePath);
         if (exe is null)
-            return new SidecarHealth(false, "未找到 vision-svc.exe（官方完整包会自动释放；本地构建需先 cargo build）");
+            return new SidecarHealth(false, SidecarInstaller.LastError is { } err
+                ? $"侧车释放失败：{err}"
+                : "未找到 vision-svc.exe（官方完整包会自动释放；本地构建需先 cargo build）");
 
         var models = SidecarModelLocator.Locate(cfg.ModelsDir);
         if (models is null)

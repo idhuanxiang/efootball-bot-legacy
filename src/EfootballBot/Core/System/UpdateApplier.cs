@@ -113,11 +113,31 @@ public static class UpdateApplier
             }
 
             // ③ 原子交换（失败自动回滚，本进程不受影响）
-            SwapExe(exePath, newExePath);
+            string oldExePath = SwapExe(exePath, newExePath);
             Log($"交换完成：新版本已就位（{Path.GetFileName(exePath)}），旧版本保留为 {OldSuffix}");
 
             // ④ 启动新实例（--updated：等待本进程退出后接管，并做备份清理）
-            LaunchNewVersion(exePath);
+            try
+            {
+                LaunchNewVersion(exePath);
+            }
+            catch (Exception lex)
+            {
+                // 启动失败（多为拒绝 UAC）：必须把磁盘还原成原版本。否则下次重试时 SwapExe
+                // 会把「已经是新版」的 exe 当成旧备份，真正的旧版就被永久覆盖、无从回退。
+                Log($"新版本启动失败（{lex.Message}），正在回滚磁盘…");
+                try
+                {
+                    File.Move(exePath, newExePath, overwrite: true);
+                    File.Move(oldExePath, exePath, overwrite: true);
+                    Log("回滚成功：磁盘上仍是当前版本");
+                }
+                catch (Exception rex)
+                {
+                    Log($"回滚失败：{rex.Message}；旧版本保留在 {Path.GetFileName(oldExePath)}，可手动还原");
+                }
+                throw new IOException($"新版本启动失败：{lex.Message}", lex);
+            }
             Log($"新实例已启动（pid {Environment.ProcessId} 的接替者），等待本进程退出");
 
             // 临时目录使命完成（download.bin 已移走），空壳即删；失败时保留供排查，
@@ -359,7 +379,7 @@ public static class UpdateApplier
     /// 连回滚都失败时抛出并详记日志——此时原路径缺失、仅剩 *.old，由 FinalizeAfterUpdate
     /// 的 RestoreOld 分支在下次启动时救命。
     /// </summary>
-    internal static void SwapExe(string exePath, string newExePath)
+    internal static string SwapExe(string exePath, string newExePath)
     {
         string oldPath = OldPathFor(exePath);
         try { if (File.Exists(oldPath)) File.Delete(oldPath); } catch { /* 无残留或被占用（上轮备份待清）则继续 */ }
@@ -386,6 +406,7 @@ public static class UpdateApplier
             }
             throw;
         }
+        return oldPath;
     }
 
     /// <summary>启动新版本实例。必须走 ShellExecute（Verb=runas）：v2.0.6 起 exe 清单强制
@@ -396,7 +417,11 @@ public static class UpdateApplier
     /// 由 FinalizeAfterUpdate 收尾（四象限 DeleteOld）。</summary>
     internal static void LaunchNewVersion(string exePath)
     {
-        using var p = Process.Start(new ProcessStartInfo(exePath, UpdatedArg)
+        // 档案要跟着走：否则 --profile A 的实例更新后落到默认档案，配置/日志/单实例锁全变样
+        var args = UpdatedArg;
+        if (!string.IsNullOrEmpty(AppPaths.Profile))
+            args += $" --profile \"{AppPaths.Profile}\"";
+        using var p = Process.Start(new ProcessStartInfo(exePath, args)
         {
             UseShellExecute = true,
             Verb = "runas",
