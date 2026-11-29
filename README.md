@@ -1,7 +1,8 @@
 > ⚠️ **本仓库已停止维护，不再发布新版本。**
 >
 > 项目已迁移至 **[idhuanxiang/efootball-bot](https://github.com/idhuanxiang/efootball-bot)**：
-> 自 v9.5.0 起独立维护，只面向 Steam 国际服（国服相关内容已移除）。
+> 自 v1.0.0 起独立维护，只面向 Steam 国际服（国服相关内容已移除）。
+> 注意：新仓版本号已从 1.0.0 重新起算，旧 9.x 不会收到自动更新提示，请手动下载一次新包覆盖安装。
 > 下载新版本、查看更新说明、反馈问题，请前往新仓库 ↓
 >
 > **https://github.com/idhuanxiang/efootball-bot/releases**
