@@ -1,3 +1,15 @@
+> ⚠️ **本仓库已停止维护，不再发布新版本。**
+>
+> 项目已迁移至 **[idhuanxiang/efootball-bot](https://github.com/idhuanxiang/efootball-bot)**：
+> 自 v9.5.0 起独立维护，只面向 Steam 国际服（国服相关内容已移除）。
+> 下载新版本、查看更新说明、反馈问题，请前往新仓库 ↓
+>
+> **https://github.com/idhuanxiang/efootball-bot/releases**
+>
+> 本仓库保留为历史存档，v9.4.6 及更早的 Release 仍可正常下载。
+
+---
+
 # eFootball 挂机助手
 
 > 为实况足球（eFootball）端游打造的自动化挂机工具 —— 国际服 / 国服双支持：自动比赛、自动领奖、自动换人、自动切活动，解放双手。
