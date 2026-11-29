@@ -23,10 +23,6 @@ public sealed class TimingConfig
     public int TapGapMs { get; set; } = 220;        // 按键间隔
     public int DpadHoldMs { get; set; } = 140;
     public int OcrIntervalMs { get; set; } = 900;   // 屏幕识别间隔
-    public int PageTimeoutS { get; set; } = 45;     // 单页面最长等待
-    public int LoadingTimeoutS { get; set; } = 120;
-    public int MatchTimeoutMin { get; set; } = 30;  // 单场比赛最长等待（实测整场约20~25分钟）
-    public int ResultAKeyCount { get; set; } = 24;  // 结算页连按 A 的次数
     public int HumanJitterMs { get; set; } = 90;    // 随机人为抖动
     // 非必须立即的连点（比赛中挂机按 A、赛后弹窗确认）使用闭区间随机等待，降低行为机械感
     public int IdleTapMinMs { get; set; } = 1000;
@@ -711,8 +707,9 @@ public sealed class AppConfig
     public string Theme { get; set; } = "Obsidian"; // Obsidian / Silver / Violet / Emerald / Crimson
     /// <summary>OCR 识别引擎：SimdPaddle（纯托管 PP-OCR，默认）/ RapidV6（ONNX Runtime CPU）/
     /// Sidecar（Rust vision-svc）/ UnlimitedOcr（外部 VLM 服务，HTTP 接入）。
-    /// 实测侧车 OCR 往返约 160ms（SimdPaddle 约 190ms）但文字质量更差（逐条一致率约 12%），
-    /// 故默认仍用 SimdPaddle；需要时可在设置里手动切 Sidecar。
+    /// 旧版按 index 逐条比对得到的「约 12% 一致率」会在两侧框数/排序不同时整体错位，
+    /// 不能作为质量结论（`VisionProbe --ocr-ab` 已改为 IoU 匹配）；
+    /// 加上发布包不随附 vision-svc.exe，默认仍用 SimdPaddle，需要时可在设置里手动切 Sidecar。
     /// 旧值 Windows(1)=已删除的 Windows 内置 OCR，读取后按 SimdPaddle 处理。下次启动挂机生效。</summary>
     public OcrEngineKind OcrEngine { get; set; } = OcrEngineKind.SimdPaddle;
 

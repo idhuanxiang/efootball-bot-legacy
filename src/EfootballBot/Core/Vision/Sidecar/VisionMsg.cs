@@ -62,6 +62,16 @@ public sealed class VisionMsg
     [JsonPropertyName("words")] public List<SidecarWord>? Words { get; set; }
     // —— YOLO ——
     [JsonPropertyName("boxes")] public List<SidecarBox>? Boxes { get; set; }
+    // —— observe（一次往返：帧指纹 + 可选 OCR/YOLO）——
+    /// <summary>请求开关：是否顺带跑 OCR / YOLO。</summary>
+    [JsonPropertyName("ocr")] public bool? Ocr { get; set; }
+    [JsonPropertyName("detect")] public bool? Detect { get; set; }
+    /// <summary>帧指纹时跳过的归一化区域 [x0,y0,x1,y1]。</summary>
+    [JsonPropertyName("mask")] public float[][]? Mask { get; set; }
+    /// <summary>请求开关：是否计算帧指纹（缺省 true；OCR 未到期时可关掉省一次全帧扫描）。</summary>
+    [JsonPropertyName("want_hash")] public bool? WantHash { get; set; }
+    /// <summary>observe 响应：FNV-1a 64 帧指纹。</summary>
+    [JsonPropertyName("hash")] public ulong? Hash { get; set; }
     // —— 区域（ocr/detect 请求，归一化 [x,y,w,h]）——
     [JsonPropertyName("region")] public float[]? Region { get; set; }
     /// <summary>诊断文本（捕获内部指标，排障用）。</summary>

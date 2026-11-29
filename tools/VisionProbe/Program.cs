@@ -206,15 +206,79 @@ static class OcrAb
         }
         catch (Exception ex) { Console.WriteLine($"YOLO 跳过: {ex.Message}"); }
 
-        // ---- 简单一致性：按 index 比较文本 ----
-        var n = Math.Min(csRuns[0].Words.Count, rr.Words.Count);
+        // ---- 一致性：按 IoU 匹配后再比文本 ----
+        // 不能按 index 硬比：两侧框数不同、阅读顺序不同，错一位后面全错（会让真实一致率看起来极低）。
+        var csWords = csRuns[0].Words;
+        var rsWords = rr.Words;
+        var pairs = new List<(double Iou, int Cs, int Rs)>();
+        for (var i = 0; i < csWords.Count; i++)
+            for (var j = 0; j < rsWords.Count; j++)
+            {
+                var v = Iou(csWords[i], rsWords[j]);
+                if (v >= IouThreshold) pairs.Add((v, i, j));
+            }
+        pairs.Sort((a, b) => b.Iou.CompareTo(a.Iou)); // 贪心：IoU 高的先认领，保证一对一
+        var usedCs = new bool[csWords.Count];
+        var usedRs = new bool[rsWords.Count];
+        var matched = 0;
         var same = 0;
-        for (var i = 0; i < n; i++)
-            if (csRuns[0].Words[i].Text == rr.Words[i].Text) same++;
-        Console.WriteLine($"逐条一致 {same}/{n}（{(n == 0 ? 0 : 100.0 * same / n):F0}%）");
+        var sameNoSpace = 0;
+        var iouSum = 0.0;
+        var diffs = new List<string>();
+        foreach (var (v, i, j) in pairs)
+        {
+            if (usedCs[i] || usedRs[j]) continue;
+            usedCs[i] = true;
+            usedRs[j] = true;
+            matched++;
+            iouSum += v;
+            var a = csWords[i].Text;
+            var b = rsWords[j].Text;
+            if (a == b) same++;
+            if (StripSpace(a) == StripSpace(b)) sameNoSpace++;
+            else if (diffs.Count < 8) diffs.Add($"\"{a}\" | \"{b}\"（IoU {v:F2}）");
+        }
+        var onlyCs = Enumerable.Range(0, csWords.Count)
+            .Where(i => !usedCs[i] && !string.IsNullOrWhiteSpace(csWords[i].Text))
+            .Select(i => csWords[i].Text).ToList();
+        var onlyRs = Enumerable.Range(0, rsWords.Count)
+            .Where(j => !usedRs[j] && !string.IsNullOrWhiteSpace(rsWords[j].Text))
+            .Select(j => rsWords[j].Text).ToList();
+
+        Console.WriteLine();
+        Console.WriteLine($"IoU 匹配（阈值 {IouThreshold:F1}）：{matched} 对，均 IoU {(matched == 0 ? 0 : iouSum / matched):F2}");
+        Console.WriteLine($"  词数 C#={csWords.Count}  Rust={rsWords.Count}  差={csWords.Count - rsWords.Count:+#;-#;0}");
+        Console.WriteLine($"  文本一致 {same}/{matched}（{Pct(same, matched)}）  忽略空白 {sameNoSpace}/{matched}（{Pct(sameNoSpace, matched)}）");
+        Console.WriteLine($"  仅 C# 有 {onlyCs.Count}: {JoinTexts(onlyCs)}");
+        Console.WriteLine($"  仅 Rust 有 {onlyRs.Count}: {JoinTexts(onlyRs)}");
+        foreach (var d in diffs) Console.WriteLine($"  匹配但不同: {d}");
         return 0;
     }
 
+    private const double IouThreshold = 0.5;
+
+    /// <summary>归一化坐标下的交并比。</summary>
+    private static double Iou(OcrWord a, OcrWord b)
+    {
+        var ix = Math.Max(0, Math.Min(a.X + a.W, b.X + b.W) - Math.Max(a.X, b.X));
+        var iy = Math.Max(0, Math.Min(a.Y + a.H, b.Y + b.H) - Math.Max(a.Y, b.Y));
+        var inter = ix * iy;
+        var union = a.W * a.H + b.W * b.H - inter;
+        return union > 0 ? inter / union : 0;
+    }
+
+    private static string StripSpace(string s)
+        => string.Concat(s.Where(c => !char.IsWhiteSpace(c)));
+
+    private static string Pct(int n, int total)
+        => total == 0 ? "—" : $"{100.0 * n / total:F0}%";
+
+    private static string JoinTexts(List<string> texts)
+    {
+        if (texts.Count == 0) return "（无）";
+        var head = string.Join(" / ", texts.Take(8).Select(t => $"\"{t}\""));
+        return texts.Count > 8 ? head + " …" : head;
+    }
 }
 
 static class LiveOcr

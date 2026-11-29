@@ -747,9 +747,12 @@ public sealed class OcrRecognizer : IDisposable
             {
                 result = await _backend.RecognizeAsync(scaled, ct).ConfigureAwait(false);
             }
-            catch (InvalidOperationException ex) when (_backend is SidecarOcrBackend)
+            catch (Exception ex) when (_backend is SidecarOcrBackend
+                                        && ex is not (OperationCanceledException or ObjectDisposedException))
             {
-                // vision-svc 运行期熔断/断连：立即回退进程内引擎并重跑本帧，绝不把挂机卡死
+                // vision-svc 运行期熔断/断连/启动失败：立即回退进程内引擎并重跑本帧，绝不把挂机卡死。
+                // 自检现在只查文件、不再预启动进程，所以这里的异常类型不止 InvalidOperationException
+                // （exe 缺 DLL、端口/共享内存失败等都可能是 Win32Exception/TimeoutException）。
                 try { _backend.Dispose(); } catch { }
                 try
                 {

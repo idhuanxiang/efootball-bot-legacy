@@ -196,6 +196,21 @@ fn nms(mut dets: Vec<Detect>, iou_thresh: f32) -> Vec<Detect> {
     out
 }
 
+/// 由 rec 输出最后两维判断 `(steps, classes, t_major)`：类别维 = 与词典规模接近的那一维。
+/// PP-OCR rec 类别数 = 词典 + blank（不同导出可能是 dict+1 或 dict+2），旧实现要求
+/// 精确等于 dict+2，一旦不符就按 [1,T,C] 解读；而 PP-OCRv6 实测是 [1,C,T]——
+/// 维度顺序读反会把整行解成乱码。这里按「哪一维接近词典大小」判断，兼容两种类别数。
+fn rec_layout(d1: usize, d2: usize, dict_n: usize) -> (usize, usize, bool) {
+    let near = |d: usize| d >= dict_n.saturating_sub(4) && d <= dict_n + 8;
+    if near(d2) {
+        (d1, d2, true) // [1, T, C]
+    } else if near(d1) {
+        (d2, d1, false) // [1, C, T]（PP-OCRv6 实测）
+    } else {
+        (d1, d2, true) // 兜底：沿用历史行为
+    }
+}
+
 pub struct ModelPaths {
     pub det: String,
     pub rec: String,
@@ -365,7 +380,6 @@ impl OcrEngine {
 
         // ---- rec（按宽度分桶批量推理：PP-OCR rec 是热点，逐框跑会白等）----
         let t_rec = Instant::now();
-        let expected = self.dict.len() + 2;
         let mut words: Vec<(DetBox, Word)> = Vec::with_capacity(boxes.len());
 
         // 1) 每个框先算好目标宽度并按 16 对齐分桶
@@ -432,13 +446,7 @@ impl OcrEngine {
                     continue;
                 }
                 let (d1, d2) = (dims[dims.len() - 2], dims[dims.len() - 1]);
-                let (steps, classes, t_major) = if d2 == expected {
-                    (d1, d2, true)
-                } else if d1 == expected {
-                    (d2, d1, false)
-                } else {
-                    (d1, d2, true)
-                };
+                let (steps, classes, t_major) = rec_layout(d1, d2, self.dict.len());
                 self.last_classes = classes;
                 self.last_dims = dims.clone();
                 let per_sample = steps * classes;
@@ -498,5 +506,26 @@ impl OcrEngine {
         self.last_infer_ms = infer_s * 1000.0;
         self.last_post_ms = post_s * 1000.0;
         Ok(words.into_iter().map(|(_, w)| w).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rec_layout;
+
+    #[test]
+    fn rec_layout_accepts_both_class_counts() {
+        let dict = 6623usize; // PP-OCRv6 small 词典规模（classes = dict + 1 或 + 2）
+        for classes in [dict + 1, dict + 2] {
+            // [1, C, T]（v6 实测）：steps 在前、classes 在后
+            assert_eq!(rec_layout(classes, 40, dict), (40, classes, false));
+            // [1, T, C]：classes 在后
+            assert_eq!(rec_layout(40, classes, dict), (40, classes, true));
+        }
+    }
+
+    #[test]
+    fn rec_layout_falls_back_to_t_major_on_unknown_shape() {
+        assert_eq!(rec_layout(7, 9, 6623), (7, 9, true));
     }
 }

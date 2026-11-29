@@ -180,6 +180,29 @@ public partial class MainWindow
         PnlUnlimitedOcr.Visibility = CmbOcrEngine.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    /// <summary>按当前勾选状态刷新侧车提示（勾选/启用后不再一直显示“已关闭”）。</summary>
+    private void RefreshVisionSidecarState()
+    {
+        bool enabled = ChkVisionSidecar.IsChecked == true;
+        var sidecarExe = EfootballBot.Core.Vision.Sidecar.VisionSidecarLocator.Locate(_cfg.VisionSidecar.ExePath);
+        var health = EfootballBot.Core.Vision.Sidecar.VisionSidecarSelfCheck.Health;
+        TxtVisionSidecarState.Text = !enabled
+            ? "已关闭（捕获/检测走进程内）"
+            : health is { Usable: false } h
+                ? $"上次自检未通过：{h.Reason}（已回退进程内）"
+                : health is { Usable: true }
+                    ? "自检通过（exe/模型齐全，开始挂机时验证出帧）"
+                    : sidecarExe is null
+                        ? @"未找到 vision-svc.exe（rust\build.bat 构建后放到程序目录）"
+                        : "已就绪（开始挂机时自检）";
+    }
+
+    private void ChkVisionSidecar_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_loadingConfig || _cfg is null || TxtVisionSidecarState is null) return;
+        RefreshVisionSidecarState();
+    }
+
     private void LoadConfigToUi()
     {
         bool prevLoading = _loadingConfig;
@@ -231,17 +254,7 @@ public partial class MainWindow
 
         // Rust 视觉 sidecar：开关 + 就绪/自检状态（只做提示，找不到或自检失败时引擎自动回退）
         ChkVisionSidecar.IsChecked = _cfg.VisionSidecar.Enabled;
-        var sidecarExe = EfootballBot.Core.Vision.Sidecar.VisionSidecarLocator.Locate(_cfg.VisionSidecar.ExePath);
-        var health = EfootballBot.Core.Vision.Sidecar.VisionSidecarSelfCheck.Health;
-        TxtVisionSidecarState.Text = !_cfg.VisionSidecar.Enabled
-            ? "已关闭（捕获/检测走进程内）"
-            : health is { Usable: false } h
-                ? $"上次自检未通过：{h.Reason}（已回退进程内）"
-                : health is { Usable: true }
-                    ? "自检通过（上次已用 vision-svc）"
-                    : sidecarExe is null
-                        ? @"未找到 vision-svc.exe（rust\build.bat 构建后放到程序目录）"
-                        : "已就绪（开始挂机时自检）";
+        RefreshVisionSidecarState();
 
         // OCR 频率 / 预览间隔：配置值可能是手改的（不在预设档位里）。原来匹配不到就什么都不设，
         // 界面停在上一次的选中项上——用户以为生效的是显示的那个值。改为落到最接近的档位。

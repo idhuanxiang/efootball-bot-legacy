@@ -92,7 +92,9 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
                             long elapsed = Environment.TickCount64 - _lastPublishTick;
                             if (elapsed < minMs)
                             {
-                                await Task.Delay(Math.Clamp(minMs - (int)elapsed, 8, 50), ct).ConfigureAwait(false);
+                                // 睡满剩余节流间隔（Task.Delay 可被 ct 取消）：旧实现封顶 50ms，
+                                // 300ms 节流下每秒醒 20 次做无意义轮询。
+                                await Task.Delay(Math.Max(8, minMs - (int)elapsed), ct).ConfigureAwait(false);
                                 continue;
                             }
                         }
@@ -103,7 +105,7 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
                             Publish(frame);
                         }
                         int waitMs = minMs > 0 && got
-                            ? Math.Clamp(minMs - (int)(Environment.TickCount64 - _lastPublishTick), 8, 50)
+                            ? Math.Max(8, minMs - (int)(Environment.TickCount64 - _lastPublishTick))
                             : 16;
                         await Task.Delay(waitMs, ct).ConfigureAwait(false);
                     }
@@ -237,11 +239,23 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
 
     public void Stop()
     {
-        try { _cts?.Cancel(); } catch { }
-        try { _loop?.Wait(3000); } catch { }
-        _cts?.Dispose();
+        var cts = _cts;
+        var loop = _loop;
         _cts = null;
         _loop = null;
+        try { cts?.Cancel(); } catch { }
+        // 取消是协作式的：循环会在 finally 里发 stop 并释放 client。这里最多等 1s
+        // （原实现等 3s，异常回退时会卡住调用线程）；没退出就把 CTS 的释放挂到续体，
+        // 避免提前 Dispose 让循环里的 Task.Delay 抛 ObjectDisposedException。
+        if (loop is not null)
+        {
+            try { loop.Wait(1000); } catch { }
+        }
+        if (cts is not null)
+        {
+            if (loop is null || loop.IsCompleted) cts.Dispose();
+            else _ = loop.ContinueWith(_ => cts.Dispose(), TaskScheduler.Default);
+        }
         _latest = null;
         _blackWarned = false;
         _backendLogged = false;

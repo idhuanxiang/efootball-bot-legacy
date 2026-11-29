@@ -18,6 +18,16 @@ public sealed record StageTiming(double RoundTrip, double Prep, double Infer, do
 }
 
 /// <summary>
+/// observe 合并结果：一次往返拿到帧指纹 +（可选）OCR 词块与 YOLO 框。
+/// <see cref="Words"/>/<see cref="Boxes"/> 为 null 表示本次没请求该项；空集合表示跑过但没有结果。
+/// </summary>
+public sealed record SidecarObservation(
+    ulong Hash,
+    IReadOnlyList<OcrWord>? Words,
+    IReadOnlyList<(int C, float S, float X, float Y, float W, float H)>? Boxes,
+    StageTiming Stages);
+
+/// <summary>
 /// Rust <c>vision-svc</c> 的托管客户端：拉起进程、建管道 server、握手 init、收发 JSON Lines、读共享内存帧。
 /// 方向约定沿用现有 Worker：**GUI/Worker 建 server，sidecar 作为 client 连进来**（与
 /// <c>Ipc.WorkerHost</c> 完全同构），因此 sidecar 也能在调试时用 <c>--selftest</c> 单独跑。
@@ -25,6 +35,14 @@ public sealed record StageTiming(double RoundTrip, double Prep, double Infer, do
 public sealed class VisionSidecarClient : IAsyncDisposable
 {
     public const uint ExpectedProtocolVersion = 1;
+
+    // 观察类命令的超时：侧车单线程按序处理，正常 OCR 200ms 量级、检测 30ms 量级。
+    // 60s 会让一次卡死拖住整轮挂机，这里只给足以覆盖模型冷启动/系统卡顿的余量，
+    // 超时后由调用方回退进程内链路（init/模型加载仍保留更长超时）。
+    private const int ObserveTimeoutMs = 15_000;
+    private const int OcrTimeoutMs = 15_000;
+    private const int DetectTimeoutMs = 10_000;
+
     private readonly Process _proc;
     private readonly NamedPipeServerStream _pipe;
     private readonly StreamReader _reader;
@@ -62,6 +80,8 @@ public sealed class VisionSidecarClient : IAsyncDisposable
     public StageTiming? LastOcrStages { get; private set; }
     /// <summary>最近一次 detect 的分阶段耗时。</summary>
     public StageTiming? LastDetectStages { get; private set; }
+    /// <summary>最近一次 observe 失败原因（成功/未调用时为 null）。</summary>
+    public string? LastObserveError { get; private set; }
 
     public string StderrSnapshot { get { lock (_stderr) { return _stderr.ToString(); } } }
 
@@ -226,7 +246,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
         VisionMsg reply;
         if (fromCapture)
         {
-            reply = await SendAsync(new VisionMsg { Cmd = "ocr", Src = "capture" }, 60000, ct).ConfigureAwait(false);
+            reply = await SendAsync(new VisionMsg { Cmd = "ocr", Src = "capture" }, OcrTimeoutMs, ct).ConfigureAwait(false);
         }
         else
         {
@@ -240,7 +260,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
                     _up ??= new UploadFrameRing($"Local\\EfootballVision-up-{PipeName}", 3840, 2160);
                     seq = _up.Publish(frame);
                 }
-                reply = await SendAsync(new VisionMsg { Cmd = "ocr", UpSeq = (ulong)seq }, 60000, ct).ConfigureAwait(false);
+                reply = await SendAsync(new VisionMsg { Cmd = "ocr", UpSeq = (ulong)seq }, OcrTimeoutMs, ct).ConfigureAwait(false);
             }
             finally
             {
@@ -268,7 +288,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
         VisionMsg reply;
         if (fromCapture)
         {
-            reply = await SendAsync(new VisionMsg { Cmd = "detect", Src = "capture" }, 60000, ct).ConfigureAwait(false);
+            reply = await SendAsync(new VisionMsg { Cmd = "detect", Src = "capture" }, DetectTimeoutMs, ct).ConfigureAwait(false);
         }
         else
         {
@@ -282,7 +302,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
                     _up ??= new UploadFrameRing($"Local\\EfootballVision-up-{PipeName}", 3840, 2160);
                     seq = _up.Publish(frame);
                 }
-                reply = await SendAsync(new VisionMsg { Cmd = "detect", UpSeq = (ulong)seq }, 60000, ct).ConfigureAwait(false);
+                reply = await SendAsync(new VisionMsg { Cmd = "detect", UpSeq = (ulong)seq }, DetectTimeoutMs, ct).ConfigureAwait(false);
             }
             finally
             {
@@ -297,6 +317,87 @@ public sealed class VisionSidecarClient : IAsyncDisposable
         return (reply.Boxes ?? new List<SidecarBox>())
             .Select(b => (b.C, b.S, b.X, b.Y, b.W, b.H))
             .ToList();
+    }
+
+    /// <summary>
+    /// 合并观察：一次往返返回帧指纹 +（可选）OCR 与 YOLO。
+    /// 帧来源与原 ocr/detect 一致（<paramref name="fromCapture"/> = 直接用侧车刚捕获的帧）。
+    /// <paramref name="wantHash"/> 为 false 时侧车不扫指纹（OCR 未到期时省一次全帧扫描）。
+    /// 失败返回 null（调用方回退旧链路），不在这里抛异常。
+    /// </summary>
+    public async Task<SidecarObservation?> ObserveAsync(
+        FrameData frame, bool fromCapture, bool wantOcr, bool wantDetect,
+        IReadOnlyList<OcrMaskRect>? masks, bool wantHash = true, CancellationToken ct = default)
+    {
+        var sw = Stopwatch.StartNew();
+        var maskArr = masks is { Count: > 0 }
+            ? masks.Take(16)
+                   .Select(r => new[] { (float)r.X0, (float)r.Y0, (float)r.X1, (float)r.Y1 })
+                   .ToArray()
+            : null;
+        VisionMsg reply;
+        if (fromCapture)
+        {
+            reply = await SendAsync(new VisionMsg
+            {
+                Cmd = "observe",
+                Src = "capture",
+                Ocr = wantOcr,
+                Detect = wantDetect,
+                Mask = maskArr,
+                WantHash = wantHash,
+            }, ObserveTimeoutMs, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            await _uploadRpcGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                long seq;
+                lock (_upGate)
+                {
+                    ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                    _up ??= new UploadFrameRing($"Local\\EfootballVision-up-{PipeName}", 3840, 2160);
+                    seq = _up.Publish(frame);
+                }
+                reply = await SendAsync(new VisionMsg
+                {
+                    Cmd = "observe",
+                    UpSeq = (ulong)seq,
+                    Ocr = wantOcr,
+                    Detect = wantDetect,
+                    Mask = maskArr,
+                    WantHash = wantHash,
+                }, ObserveTimeoutMs, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _uploadRpcGate.Release();
+            }
+        }
+        if (reply.Ev == "error")
+        {
+            LastObserveError = reply.Text ?? "observe 失败";
+            return null;
+        }
+        if (reply.Hash is null && wantHash)
+        {
+            LastObserveError = "observe 无指纹返回";
+            return null;
+        }
+        LastObserveError = null;
+        var words = reply.Words?
+            .Select(w => new OcrWord(w.T, w.X, w.Y, w.W, w.H, w.S))
+            .ToList();
+        var boxes = reply.Boxes?
+            .Select(b => (b.C, b.S, b.X, b.Y, b.W, b.H))
+            .ToList();
+        return new SidecarObservation(
+            reply.Hash ?? 0,
+            words,
+            boxes,
+            new StageTiming(sw.Elapsed.TotalMilliseconds,
+                reply.PrepMs ?? 0, reply.InferMs ?? 0, reply.PostMs ?? 0));
     }
 
     /// <summary>发一条命令并等待同 id 的响应（ack / frame / error 都算响应）。</summary>
