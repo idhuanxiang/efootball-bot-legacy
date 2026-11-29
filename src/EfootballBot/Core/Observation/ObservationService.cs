@@ -468,27 +468,27 @@ public sealed class ObservationService : IDisposable
                         _roundDets = r.Detections;
                     }
                 }
-                if (!ocrDue)
+                if (!ocrDue && _lastOcr is { } cachedOcr)
                 {
                     _lastOcrFrame = f;
-                    return new ObserveResult(f, _lastOcr, frameWaitMs, 0, 0);
+                    return new ObserveResult(f, cachedOcr, frameWaitMs, 0, 0);
                 }
                 // 静帧去重：指纹来自侧车（同算法），命中直接复用上次识别
-                if (_lastOcrHash is { } prevHash && prevHash == r.Hash)
+                if (_lastOcr is { } prevOcr && _lastOcrHash is { } prevHash && prevHash == r.Hash)
                 {
                     _lastOcrTick = Environment.TickCount64;
                     _lastOcrFrame = f;
-                    return new ObserveResult(f, _lastOcr, frameWaitMs, 0, 0);
+                    return new ObserveResult(f, prevOcr, frameWaitMs, 0, 0);
                 }
-                var ocr = r.Ocr ?? await _ocr.RecognizeAsync(f, ct);
-                var nextMasks = ocr.OsdMaskRects.Count > 0 ? ocr.OsdMaskRects : null;
-                if (!MaskRectsEqual(_osdMaskRects, nextMasks))
-                    _osdMaskRects = nextMasks;
+                var sidecarOcr = r.Ocr ?? await _ocr.RecognizeAsync(f, ct);
+                var sidecarMasks = sidecarOcr.OsdMaskRects.Count > 0 ? sidecarOcr.OsdMaskRects : null;
+                if (!MaskRectsEqual(_osdMaskRects, sidecarMasks))
+                    _osdMaskRects = sidecarMasks;
                 _lastOcrFrame = f;
-                _lastOcr = ocr;
+                _lastOcr = sidecarOcr;
                 _lastOcrHash = r.Hash; // 指纹由侧车算好，省掉主进程每帧全帧扫描
                 _lastOcrTick = Environment.TickCount64;
-                return new ObserveResult(f, ocr, frameWaitMs, 0,
+                return new ObserveResult(f, sidecarOcr, frameWaitMs, 0,
                     Environment.TickCount64 - tSide);
             }
             if (++_sidecarObserveFailures >= 2)
