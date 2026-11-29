@@ -49,14 +49,56 @@ public class HubTileFocusTests
     }
 
     [Fact]
-    public void 焦点读不出时_不误判为焦点在目标卡()
+    public void 旧UI帧_选中卡是我的联赛_几何判据能确认焦点()
     {
-        // matchhub_user_2.png 是旧 UI 布局（卡面图案与新版不同），白框边框读数不足 →
-        // 检测器返回 null（读不出）。关键是绝不返回 true —— 否则会误按 A 进错卡。
-        // 新 UI 的 5 张实机帧（用户 2026-11-23 提供，含闪烁亮/暗/不闪相位）已验证：
-        // 焦点在目标卡时返回 true、焦点在别的卡时返回 false，全部正确。
+        // matchhub_user_2.png 的选中卡确实是「我的联赛」（卡四周有一圈白框），但旧的白框环
+        // 采样口径（槽位矩形 y 0.22~0.78）对不上这张卡的真实边界——该卡更高、更靠上，
+        // 环带落在卡面内 → 读数不足 → 旧检测器返回 null（v8.2.0 的用例就此写成"绝不返回 true"）。
+        // 2026-11-29 增加几何判据（选中卡更高，卡面伸进行上方的横带）后能稳定读出焦点在第 3 格，
+        // 而第 3 格的标题正是「我的联赛」——返回 true 是对的，故用例改为锁定新行为。
         var (frame, ocr) = Load("matchhub_user_2.png");
-        Assert.NotEqual(true, HubTileLocator.IsFocusedOnTarget(ocr, frame, "我的联赛"));
+        Assert.Equal(2, HubTileLocator.FindFocusedSlot(frame));
+        Assert.True(HubTileLocator.IsFocusedOnTarget(ocr, frame, "我的联赛"));
+    }
+
+    [Fact]
+    public void 全黑帧_两路判据都读不出焦点_返回null()
+    {
+        // 过渡/加载帧：既没有更高的卡、也没有白框，两路判据都该判不出——
+        // 此时绝不能返回 true（那会盲按 A 进错卡），也不能返回 false（会触发无意义的右移）。
+        var frame = new FrameData(new byte[1280 * 720 * 4], 1280, 720, 0);
+        var ocr = MakeHubOcr(("锦标赛", 0.20), ("活动", 0.50), ("我的联赛", 0.80));
+        Assert.Null(HubTileLocator.FindFocusedSlot(frame));
+        Assert.Null(HubTileLocator.IsFocusedOnTarget(ocr, frame, "我的联赛"));
+    }
+
+    [Fact]
+    public void 退出联赛类别页后_焦点在eFootball联赛_一次到位算出右移一格()
+    {
+        // 用户 2026-11-29 实机：在「eFootball™联赛」类别选择页把模块切成我的联赛，
+        // B 回比赛页后焦点停在 eFootball联赛 卡、我的联赛 卡被裁在右边缘。
+        // 旧定位器的白框判据被锦标赛卡的亮白卡面污染（未聚焦 562 vs 真聚焦 410，2 倍判据失效）
+        // → 整帧判 null → 逐格右移 6 次仍认不出 → B 回主菜单重导航（实机就是这样连跑两轮）。
+        var (frame, ocr) = Load("matchhub_after_category_exit.png");
+        Assert.Equal(2, HubTileLocator.FindFocusedSlot(frame));
+        var plan = HubTileLocator.PlanOneShotMove(ocr, frame, "我的联赛");
+        Assert.NotNull(plan);
+        Assert.Equal(1, plan!.Delta);          // 焦点在 eFootball联赛（第 3 格），我的联赛在它右边一格
+        Assert.False(plan.TargetVisible);      // 目标卡被裁在右边缘，标题读不全
+        Assert.Equal("eFootball联赛", plan.FocusedTitle);
+    }
+
+    [Fact]
+    public void 卡排滚到最右_焦点在友谊赛_我的联赛在左边两格()
+    {
+        // 同一实机会话里逐格右移 6 次后的帧：卡排已滚到最右（我的联赛/好友对战/友谊赛），
+        // 焦点在友谊赛。目标卡可见且在左边，偏移应为 -2。
+        var (frame, ocr) = Load("matchhub_focus_friends.png");
+        Assert.Equal(2, HubTileLocator.FindFocusedSlot(frame));
+        var plan = HubTileLocator.PlanOneShotMove(ocr, frame, "我的联赛");
+        Assert.NotNull(plan);
+        Assert.Equal(-2, plan!.Delta);
+        Assert.True(plan.TargetVisible);
     }
 
     [Fact]

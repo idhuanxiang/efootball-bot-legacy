@@ -84,6 +84,12 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
     private int _hubScanMoves;
     /// <summary>比赛页最多右移几格再放弃（磁贴行随活动增减，最多 5~6 张；超过说明标题读不出来）。</summary>
     private const int MaxHubScanSteps = 6;
+    /// <summary>
+    /// 同一格上"焦点读不出"最多原地等几拍再右移。白框 5~10s 闪一次、亮约 1s，
+    /// 卡排滚动动画期间两路判据都可能暂时失效；等一拍比盲移便宜得多（盲移会把焦点移走）。
+    /// </summary>
+    private int _hubFocusWaits;
+    private const int MaxHubFocusWaits = 3;
     /// <summary>上一张卡按 A 进错了：回到比赛页先右移一格换焦点，否则定位器会在同一张卡上再按 A。</summary>
     private bool _hubForceRight;
     /// <summary>本次到达比赛页以来连续进错卡的次数（达上限 → B 回主菜单重新导航）。</summary>
@@ -224,7 +230,15 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
         // 借其他模块 Brain 认残留页（架构锁允许只读借用 Brain.Classify）；本模块页/主页/比赛中跳过。
         if (SupportsOcrTileNav && !_enteredFromHub) // 国际服标志（进错卡交下方 _enteredFromHub 恢复；国服子类关闭此引导）
         {
+            // AI 天梯「组别主页」专有词（用户 2026-11-29 实机：站在该页启动我的联赛，
+            // 共享决策把「前往比赛」当本模块主按钮直接按下 → 开了 AI 天梯的比赛）。
+            // 该页与我的联赛主页长得几乎一样（都有 组别/前往比赛），必须靠这组只有它才有的
+            // 统计行认出来；不依赖 AiLadderBrain（那边要求组别数字解析成功，OCR 一漏就整条失效）。
+            bool aiLadderHomeWords = obs.Ocr.ContainsJoined("前往比赛") &&
+                (obs.Ocr.ContainsJoined("组别分布") || obs.Ocr.ContainsJoined("当前实力评分")
+                 || obs.Ocr.ContainsJoined("比赛历史") || obs.Ocr.ContainsJoined("升级不再提供奖励"));
             bool otherModule = weeklyPageByBrain || weeklyPageByOcr // OCR 特征提取在上文已算，覆盖 YOLO 误检
+                                || aiLadderHomeWords
                                 || AiLadderBrain.Classify(obs.Ocr) != AlScreen.None
                                 || PeakLadderBrain.Classify(obs.Ocr, obs.Detections) != PlScreen.None;
             // 联赛自有页：主页 LeaguePage / 积分 PointsPage / 物品 ItemList /
@@ -535,8 +549,11 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
         // 模块自有界面拦截（国服子类在此接管主页导航与 RT 确认键）：返回非 null = 本轮已处理
         int? customWait = await InterceptAsync(obs, screen, _streak, inMatchRecently, ct);
         if (customWait is not null) return customWait.Value;
-        if (screen != MatchScreen.MatchHub && _hubScanMoves != 0)
+        if (screen != MatchScreen.MatchHub && (_hubScanMoves != 0 || _hubFocusWaits != 0))
+        {
             _hubScanMoves = 0; // 离开比赛页，重置卡排滚动扫描
+            _hubFocusWaits = 0;
+        }
         // 比赛页：定位「我的联赛」卡（国际服）。★ v8.2.0 修复（用户 2026-11-23 实机）：
         // 旧逻辑用 FindTileOffset（标题在可见卡里的位置）当「焦点已在目标卡」就直接按 A，
         // 但**标题可见 ≠ 光标选中**——卡排滚动后标题可见、焦点仍停在第一张锦标赛卡上时，
@@ -586,11 +603,23 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
                 _entryDialogAdvances = 0;
                 return 2800;
             }
-            // 焦点白框检测：只有确认焦点白框在「我的联赛」卡上才按 A（不再拿标题位置猜焦点）
-            bool? focused = HubTileLocator.IsFocusedOnTarget(obs.Ocr, obs.Frame, "我的联赛");
-            if (focused == true)
+            // 焦点判定：几何/白框两路（见 HubTileLocator.FindFocusedSlot）。三种结果分开处理——
+            // 焦点位置都读不出（白框暗相位、卡排正在滚动）→ 原地等一拍再读，绝不盲移：
+            // 盲移会把本来就在目标卡上的焦点移走，连移 6 次还认不出就只能 B 回主菜单重导航
+            // （用户 2026-11-29 实机：退出联赛后一路右移到最右再退回主菜单，十几秒白跑）。
+            // 焦点在别格 / 焦点格标题读不出（如 eFootball联赛卡标题漏读）→ 右移换焦点。
+            int? focusedSlot = HubTileLocator.FindFocusedSlot(obs.Frame);
+            string? focusedTitle = focusedSlot is null ? null : HubTileLocator.TitleAtSlot(obs.Ocr, focusedSlot.Value);
+            if (focusedSlot is null && _hubFocusWaits < MaxHubFocusWaits)
             {
-                _log($"[我的联赛] 比赛页：焦点白框确认在「我的联赛」卡，按 A（右移 {_hubScanMoves} 格）", LogLevel.Info);
+                _hubFocusWaits++;
+                return 500;
+            }
+            bool focusedOnTarget = focusedTitle == "我的联赛";
+            if (focusedOnTarget)
+            {
+                _hubFocusWaits = 0;
+                _log($"[我的联赛] 比赛页：焦点确认在「我的联赛」卡，按 A（右移 {_hubScanMoves} 格）", LogLevel.Info);
                 await _engine.Pad.Confirm();
                 _hubScanMoves = 0;
                 _enteredFromHub = true; // 下一帧核验是否真进了我的联赛，进错则 B 退回
@@ -599,14 +628,17 @@ public class MyLeagueScenario : IScenario, IModuleLifecycle
                 _entryDialogAdvances = 0;
                 return 2800;
             }
-            // focused == false（焦点明确在别的卡）或 null（白框闪烁暗相位读不出）：右移换焦点。
+            // focused == false（焦点明确在别的卡）或 null（两路判据都读不出）：右移换焦点。
             // 首次先归位最左，再逐格右移（目标卡被焦点选中时卡排自会滚入、白框亮起）。
             if (_hubScanMoves == 0)
                 await _engine.Pad.DpadRepeat(PadDir.Left, 6);
             if (_hubScanMoves < MaxHubScanSteps)
             {
                 _hubScanMoves++;
-                string why = focused == false ? "焦点在别的卡" : "白框读不出（闪烁暗相位）";
+                _hubFocusWaits = 0;
+                string why = focusedSlot is null
+                    ? "焦点读不出（白框暗相位）"
+                    : focusedTitle is null ? $"焦点在第 {focusedSlot + 1} 格（该格标题读不出）" : "焦点在别的卡";
                 _log($"[我的联赛] 比赛页：{why}，右移切焦点第 {_hubScanMoves}/{MaxHubScanSteps} 格后重读", LogLevel.Info);
                 await _engine.Pad.Dpad(PadDir.Right);
                 return 1800; // 给卡排滚动动画 + 下一帧 OCR 留足时间

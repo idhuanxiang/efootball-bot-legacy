@@ -36,37 +36,22 @@ public static class HubTileLocator
     }
 
     /// <summary>
-    /// 焦点是否确实落在目标磁贴上（v8.2.0 修复「标题可见≠光标选中」）：
-    /// 游戏用**闪烁白框**包住选中卡（用户 2026-11-23 实机：卡片四周边框近白，
-    /// 5~10s 闪一次、亮约 1s）。做法：按卡片边界采样**边框环**的近白像素——
-    /// 8 张用户实机帧标定：聚焦卡边框 151~591，未聚焦卡 0~41（含闪烁灭相位/白框完全不亮帧）。
-    /// 白框熄灭且聚焦卡图案不亮时（用户「焦点活动没闪」帧）全员 &lt;100 → 返回 null 让调用方继续等，
-    /// 绝不在读不出时误判为「焦点在目标卡」。
-    /// </summary>
-    /// <returns>
-    /// true = 焦点确认在 target 卡（可安全按 A）；
-    /// false = 焦点明确在别的卡（应继续右移换焦点，绝不按 A）；
-    /// null = 本帧读不出（白框全灭/卡面反光），调用方保持导航不误判。
-    /// </returns>
-    public static bool? IsFocusedOnTarget(OcrResult ocr, FrameData frame, string target)
-    {
-        var detected = DetectFocusedTiles(ocr, frame);
-        return detected is null ? null : detected.Value.FocusedTitle == target;
-    }
-
-    /// <summary>
-    /// 一次到位磁贴移动规划：同帧结合可见磁贴顺序与当前白框焦点所在卡，算出相对偏移量 Delta
-    /// （省掉盲目「左×6」与逐格重跑 OCR）。目标卡在屏上时直接返回精确差值；被滚出视野时按
-    /// 标准物理顺序计算方向与步数；白框灭相读不出时返回 null 交由调用方走回退扫描。
+    /// 一次到位磁贴移动规划：同帧结合可见磁贴格位与焦点所在格，算出相对偏移量 Delta
+    /// （省掉盲目「左×6」与逐格重跑 OCR）。目标卡在屏上时直接返回格位差值——
+    /// 这一步只看标题位置与焦点格位，**不要求焦点卡自己的标题读得出**（实机 eFootball联赛卡
+    /// 标题经常漏读，但它是第 3 格、目标是它右边一格，照样能一次到位）；
+    /// 目标卡被滚出视野时按标准物理顺序估算方向步数；判不出焦点时返回 null 交回退扫描。
     /// </summary>
     public static HubTileMovePlan? PlanOneShotMove(OcrResult ocr, FrameData frame, string target)
     {
-        var detected = DetectFocusedTiles(ocr, frame);
-        if (detected is null) return null;
-        var (orderedTitles, focusedIdx, focusedTitle) = detected.Value;
-        int targetIdx = orderedTitles.FindIndex(t => t == target);
-        if (targetIdx >= 0)
-            return new HubTileMovePlan(targetIdx - focusedIdx, TargetVisible: true, focusedTitle);
+        int? focusedSlot = FindFocusedSlot(frame);
+        if (focusedSlot is null) return null;
+        string focusedTitle = TitleAtSlot(ocr, focusedSlot.Value) ?? "";
+
+        int targetSlot = Array.FindIndex(Slots, s =>
+            CollectTilesForFocus(ocr).Any(t => t.Title == target && t.X >= s[0] && t.X < s[1]));
+        if (targetSlot >= 0)
+            return new HubTileMovePlan(targetSlot - focusedSlot.Value, TargetVisible: true, focusedTitle);
 
         int curCanonical = Array.IndexOf(CanonicalOrder, focusedTitle);
         int dstCanonical = Array.IndexOf(CanonicalOrder, target);
@@ -76,42 +61,115 @@ public static class HubTileLocator
         return null;
     }
 
-    private static (List<string> OrderedTitles, int FocusedIdx, string FocusedTitle)? DetectFocusedTiles(
-        OcrResult ocr, FrameData frame)
+    /// <summary>磁贴行三格的横向区间（按画面宽归一）。</summary>
+    private static readonly double[][] Slots =
     {
-        var tiles = CollectTilesForFocus(ocr);
-        if (tiles.Count < 2 || frame.Width < 100 || frame.Height < 100) return null;
+        new[] { 0.050, 0.340 },  // 第 1 格（锦标赛消失后是活动）
+        new[] { 0.355, 0.645 },  // 第 2 格
+        new[] { 0.650, 0.950 },  // 第 3 格
+    };
 
-        var sorted = tiles.OrderBy(t => t.X).ToList();
-        double[][] slots =
-        {
-            new[] { 0.050, 0.340 },  // 第 1 格（锦标赛消失后是活动）
-            new[] { 0.355, 0.645 },  // 第 2 格
-            new[] { 0.650, 0.950 },  // 第 3 格
-        };
-        const double cardTop = 0.22, cardBottom = 0.78;
+    /// <summary>
+    /// 焦点是否确实落在目标磁贴上（v8.2.0 起以焦点视觉为准，「标题可见≠光标选中」）。
+    /// true = 焦点确认在 target 卡（可安全按 A）；false = 焦点明确在别的卡（继续右移换焦点）；
+    /// null = 本帧判不出（白框暗相位 / 焦点卡标题读不出），调用方保持导航不误判。
+    /// </summary>
+    public static bool? IsFocusedOnTarget(OcrResult ocr, FrameData frame, string target)
+    {
+        int? slot = FindFocusedSlot(frame);
+        if (slot is null) return null;
+        string? title = TitleAtSlot(ocr, slot.Value);
+        if (title is null) return null; // 焦点位置知道，但那格标题读不出：不能确认也不能否认
+        return title == target;
+    }
 
-        var scores = new List<(string Title, int White)>();
-        for (int i = 0; i < slots.Length; i++)
-        {
-            double x0 = slots[i][0], x1 = slots[i][1];
-            var inSlot = sorted.Where(t => t.X >= x0 && t.X < x1).ToList();
-            if (inSlot.Count == 0) continue;
-            int white = CountWhiteRing(frame, x0, x1, cardTop, cardBottom, 0.005);
-            scores.Add((inSlot[0].Title, white));
-        }
-        if (scores.Count == 0) return null;
+    /// <summary>
+    /// 当前焦点在第几格（0 起，按屏幕从左到右）；判不出返回 null。
+    ///
+    /// 两路判据，几何优先：
+    /// ① **聚焦卡更高**（选中卡会放大并上移，卡面伸进磁贴行上方本应只有背景的横带）。
+    ///    2026-11-29 四张实机帧标定：聚焦格 12%~37%，其余格一律 0%——比白框亮度稳得多。
+    /// ② 白框环近白像素（旧判据，保留兜底）：聚焦卡 151~591，未聚焦 0~41。
+    ///
+    /// 为什么必须补 ①（用户 2026-11-29 实机）：卡面图案本身就白（锦标赛卡是亮白红底），
+    /// 环带采样把卡内白字/亮图算进未聚焦卡，读数倒挂（未聚焦 562 &gt; 真聚焦 410），
+    /// 2 倍判据直接失效 → 定位器返回 null → 逐格右移时明明经过目标卡也认不出 →
+    /// 一路刷到最右再 B 回主菜单。几何判据与卡面图案无关，不会倒挂。
+    /// </summary>
+    public static int? FindFocusedSlot(FrameData frame)
+    {
+        if (frame.Width < 100 || frame.Height < 100) return null;
+        if (frame.Bgra.Length < frame.Width * frame.Height * 4) return null;
+        int? byShape = FocusSlotByProtrusion(frame);
+        if (byShape is not null) return byShape;
+        return FocusSlotByRing(frame);
+    }
 
-        int bestIdx = 0;
+    /// <summary>某一格磁贴的标题（按该格横向区间取读数）；读不出返回 null。</summary>
+    public static string? TitleAtSlot(OcrResult ocr, int slot)
+    {
+        if (slot is < 0 or > 2) return null;
+        var inSlot = CollectTilesForFocus(ocr)
+            .Where(t => t.X >= Slots[slot][0] && t.X < Slots[slot][1])
+            .ToList();
+        return inSlot.Count == 0 ? null : inSlot[0].Title;
+    }
+
+    // 聚焦卡「更高」的判据：采样磁贴行上方那条本应只有背景的横带（归一化 y）。
+    // 实机标定（1273×720 与 1280×720 两种窗口）：聚焦格 12%~37%，其余格 0%。
+    private const double ProtrudeBandTop = 0.14;
+    private const double ProtrudeBandBottom = 0.19;
+    private const int ProtrudeMinPercent = 8;
+    private const int ProtrudeGapPercent = 10;
+
+    private static int? FocusSlotByProtrusion(FrameData frame)
+    {
+        var bands = new int[Slots.Length];
+        for (int i = 0; i < Slots.Length; i++)
+            bands[i] = BrightPercent(frame, Slots[i][0], Slots[i][1], ProtrudeBandTop, ProtrudeBandBottom);
+
+        int best = 0;
+        for (int i = 1; i < bands.Length; i++)
+            if (bands[i] > bands[best]) best = i;
+        int second = bands.Where((_, i) => i != best).DefaultIfEmpty(0).Max();
+        return bands[best] >= ProtrudeMinPercent && bands[best] - second >= ProtrudeGapPercent
+            ? best
+            : null;
+    }
+
+    /// <summary>矩形内"非近黑"像素占比（%）。</summary>
+    private static int BrightPercent(FrameData f, double x0, double x1, double y0, double y1)
+    {
+        int xa = Math.Clamp((int)(f.Width * x0), 0, f.Width);
+        int xb = Math.Clamp((int)(f.Width * x1), 0, f.Width);
+        int ya = Math.Clamp((int)(f.Height * y0), 0, f.Height);
+        int yb = Math.Clamp((int)(f.Height * y1), 0, f.Height);
+        int n = 0, total = 0;
+        for (int y = ya; y < yb; y++)
+            for (int x = xa; x < xb; x++)
+            {
+                int i = (y * f.Width + x) * 4;
+                int lum = (f.Bgra[i] * 29 + f.Bgra[i + 1] * 150 + f.Bgra[i + 2] * 77) >> 8;
+                total++;
+                if (lum > 60) n++;
+            }
+        return total == 0 ? 0 : (int)(100.0 * n / total);
+    }
+
+    // 焦点白框阈值（8 张用户实机帧标定：聚焦卡边框环 151~591，未聚焦卡 0~41）
+    private const int FocusRingMin = 100;
+
+    private static int? FocusSlotByRing(FrameData frame)
+    {
+        var scores = new List<int>();
+        for (int i = 0; i < Slots.Length; i++)
+            scores.Add(CountWhiteRing(frame, Slots[i][0], Slots[i][1], 0.22, 0.78, 0.005));
+
+        int best = 0;
         for (int i = 1; i < scores.Count; i++)
-            if (scores[i].White > scores[bestIdx].White) bestIdx = i;
-
-        var best = scores[bestIdx];
-        int restMax = scores.Where((_, i) => i != bestIdx).Select(s => s.White)
-                            .DefaultIfEmpty(0).Max();
-        if (best.White < FocusRingMin || best.White < restMax * 2)
-            return null;
-        return (scores.Select(s => s.Title).ToList(), bestIdx, best.Title);
+            if (scores[i] > scores[best]) best = i;
+        int restMax = scores.Where((_, i) => i != best).DefaultIfEmpty(0).Max();
+        return scores[best] >= FocusRingMin && scores[best] >= restMax * 2 ? best : null;
     }
 
     /// <summary>卡片矩形边框环上的近白像素数（r/g/b 都高且彼此接近 = 白色亮边）。</summary>
@@ -154,9 +212,6 @@ public static class HubTileLocator
         }
         return tiles;
     }
-
-    // 焦点白框阈值（8 张用户实机帧标定：聚焦卡边框环 151~591，未聚焦卡 0~41）
-    private const int FocusRingMin = 100;
 
     /// <summary>
     /// 这一帧认出几枚磁贴标题。用途：判断"画面真的是比赛页磁贴行"——从别的页（如锦标赛子页）
