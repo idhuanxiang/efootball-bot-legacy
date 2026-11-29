@@ -39,6 +39,9 @@ public sealed class CaptureHost : ICaptureProvider
     }
 
     public bool SidecarActive => _sidecar is not null;
+    /// <summary>当前侧车捕获实例（未启用为 null）。引擎据 <see cref="SidecarCaptureProvider.Backend"/>
+    /// 判断侧车拍的是整屏还是游戏窗口——两者的遮挡/窗口消失判定完全不同。</summary>
+    public SidecarCaptureProvider? Sidecar => _sidecar;
     private ICaptureProvider Active => (ICaptureProvider?)_sidecar ?? _wgc;
 
     public bool HasFrame => Active.TryGetLatest() is not null;

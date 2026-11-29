@@ -101,6 +101,27 @@ public static class GameWindow
         return GetAncestor(top, GA_ROOT) != GetAncestor(hwnd, GA_ROOT);
     }
 
+    /// <summary>
+    /// 句柄是否仍指向"还活着"的游戏窗口：IsWindow 通过 + 属主进程仍在运行。
+    ///
+    /// 只查 <see cref="IsWindow"/> 不够——游戏退出后 Windows 会把同一个 HWND 值复用给别的窗口，
+    /// 桌面复制（DXGI / 侧车 dxgi）又不依赖窗口是否有效，照常出帧，于是引擎会以为"游戏还在"，
+    /// 继续对着桌面或别的窗口按键（2026-11-29 实机：游戏进程已不存在，挂机仍在按 A）。
+    /// </summary>
+    public static bool IsGameWindowAlive(nint hwnd)
+    {
+        if (hwnd == nint.Zero || !IsWindow(hwnd)) return false;
+        if (GetWindowThreadProcessId(hwnd, out int pid) == 0 || pid == 0) return false;
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            return !p.HasExited;
+        }
+        catch { return false; }
+    }
+
+    [DllImport("user32.dll")] private static extern bool IsWindow(nint h);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hWnd, out int pid);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint h);
     [DllImport("user32.dll")] private static extern nint WindowFromPoint(POINT pt);
     [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);

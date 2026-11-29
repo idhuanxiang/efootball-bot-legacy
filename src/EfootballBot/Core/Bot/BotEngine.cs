@@ -150,8 +150,11 @@ public sealed class BotEngine : IDisposable
     private SessionScheduler _scheduler;
 
     private BackgroundParker? _parker;
-    /// <summary>GDI+停靠黑帧自动还原是否已执行（每次运行一次，避免反复横跳）。</summary>
-    private bool _blackGdiUnparked;
+    /// <summary>「停靠后拍不到画面」的自动还原是否已执行（每次运行一次，避免反复横跳）。</summary>
+    private bool _parkingBlindUnparked;
+    /// <summary>停靠状态下连续全黑帧判定：进程内 WGC 靠 DWM 合成不受停靠影响；
+    /// GDI / DXGI / 侧车都要求屏幕上有这个窗口，连续 3 帧全黑即判定"看不见屏外窗口"。</summary>
+    private readonly ParkedBlindWatch _parkedBlindWatch = new();
     /// <summary>捕获熔断后是否已降级 GDI（每次运行一次，降级失败才真正停机）。</summary>
     private bool _gdiFallbackTried;
     /// <summary>本次运行已放弃 sidecar 捕获（运行期崩溃后切回进程内，不再重试拉起）。</summary>
@@ -162,7 +165,8 @@ public sealed class BotEngine : IDisposable
     private DateTime _lastBlackLogAt;
     /// <summary>不可信帧（软件自身界面/游戏被遮挡）暂停告警上次输出时间（30s 节流）。</summary>
     private DateTime _lastUntrustedLogAt;
-    /// <summary>本轮观测到的帧为何不可信：null=可信，"own_gui"=拍到了本软件界面，"covered"=游戏被遮挡。</summary>
+    /// <summary>本轮观测到的帧为何不可信：null=可信，"own_gui"=拍到了本软件界面，
+    /// "covered"=游戏被遮挡，"window_gone"=整屏捕获但游戏窗口已消失（拍到的是桌面）。</summary>
     private string? _lastObsUntrustedReason;
     /// <summary>陈旧帧告警上次输出时间（5 分钟节流）。</summary>
     private DateTime _lastStaleWarnAt;
@@ -495,6 +499,10 @@ public sealed class BotEngine : IDisposable
             _parkTarget = parkTarget; // 重启游戏后按同一目标重新停靠（虚拟屏矩形不随进程变化）
             _parker ??= new BackgroundParker(LogInternal, _cfg.BackgroundParking.WatchdogIntervalMs);
             _parker.Start(parkWin.Handle, parkTarget);
+            if (_parker.IsParked && Capture.SidecarActive)
+                LogInternal($"后台停靠与 Rust 侧车捕获同时开启（侧车后端={Capture.Sidecar?.Backend ?? "auto"}）：" +
+                    "侧车走 dxgi/桌面复制时拍到的是整屏，窗口移出屏幕后画面里没有游戏——" +
+                    "若连续 3 帧全黑会自动还原窗口并停用本次停靠（放弃隐藏保挂机）", LogLevel.Warn);
         }
         // 共存让步传感器已随 3.3.0 共存模式移除（全权接管：真实手柄挂机期间禁用让位）
         _gdiFallbackTried = false;
@@ -649,20 +657,24 @@ public sealed class BotEngine : IDisposable
                             }
                         }
                         var obs = await ObserveAsync(token);
-                        // GDI 兜底 + 后台停靠 = 黑帧（PrintWindow 取不到屏外 D3D 内容）：
-                        // 停靠看门狗与还原会互相打架——整体停掉停靠（还原窗口 + 停看门狗），
-                        // 放弃隐藏保挂机（WGC/DXGI 均不可用时的唯一可行组合）
-                        if (_cfg.BackgroundParking.Enabled &&
-                            Observation.Provider is GdiWindowCapture &&
-                            _parker is { IsParked: true } &&
-                            Observation.LatestFrame is { } gdiFrame &&
-                            IsMostlyBlack(gdiFrame) && !_blackGdiUnparked)
+                        // 停靠 + 黑帧（2026-11-29 实机）：窗口移出屏幕后，只有进程内 WGC 还能拿到画面
+                        //（窗口捕获走 DWM 合成，与窗口在不在屏幕上无关）。其余链路都要求"屏幕上有这个窗口"：
+                        // GDI PrintWindow 取不到屏外 D3D 内容；桌面复制（进程内 DXGI / 侧车 dxgi）拍的是整屏，
+                        // 屏外窗口根本不在画面里；侧车 WGC 依赖 DWM 合成，窗口离屏后同样常拿不到新帧。
+                        // 现场：18:50 停靠后侧车连续报全黑 → 18:54 重启退回 DXGI 整屏 → 之后整夜对着桌面按键。
+                        // 连续 3 帧全黑（每轮间隔 ≥1s）才动手，避开加载/切页那类真实短黑屏。
+                        // 兜不住就还原窗口、放弃本次隐藏——比起整夜空转，看得见画面更重要。
+                        if (_cfg.BackgroundParking.Enabled && _parker is { } parker && !_parkingBlindUnparked
+                            && _parkedBlindWatch.Observe(
+                                parker.IsParked,
+                                windowCaptureProvider: Observation.Provider is CaptureHost { SidecarActive: false },
+                                frameIsBlack: IsMostlyBlack(obs.Frame)))
                         {
-                            _blackGdiUnparked = true;
-                            LogInternal("GDI 兜底捕获在停靠状态下取到黑帧（PrintWindow 取不到屏外 D3D 内容）", LogLevel.Warn);
-                            _parker.Stop();
-                            LogInternal("已自动还原窗口位置并停用本次运行的停靠：放弃隐藏，优先保证挂机可用。" +
-                                "重启电脑修复显卡驱动后，WGC 捕获 + 后台停靠即可兼得", LogLevel.Warn);
+                            _parkingBlindUnparked = true;
+                            LogInternal("后台停靠期间连续 3 帧拍不到画面" +
+                                $"（当前捕获={DescribeCaptureKindForPark()}）：游戏窗口移出屏幕后这组捕获取不到游戏内容，" +
+                                "已自动还原窗口并停用本次运行的停靠——放弃隐藏，优先保证挂机可用", LogLevel.Warn);
+                            try { parker.Stop(); } catch { }
                         }
                         // 不可信帧防护：拍到的不是游戏（软件自己的窗口在前台/游戏被别的窗口盖住）。
                         // 这种情况下识别结果与按键必然错位——实机里表现为在聊天窗口上连按 A、
@@ -673,9 +685,12 @@ public sealed class BotEngine : IDisposable
                             if ((DateTime.Now - _lastUntrustedLogAt).TotalSeconds >= 30)
                             {
                                 _lastUntrustedLogAt = DateTime.Now;
-                                LogInternal(untrusted == "own_gui"
-                                        ? "捕获画面是挂机软件自己的窗口：已暂停挂机操作（读到的是软件界面文字，按键会落在错误位置）…请把游戏窗口露出来"
-                                        : "游戏窗口被其他窗口遮挡：已暂停挂机操作（桌面复制拍的是整屏，被遮挡时识别到的是别的窗口画面）…请把游戏窗口露出来",
+                                LogInternal(untrusted switch
+                                    {
+                                        "own_gui" => "捕获画面是挂机软件自己的窗口：已暂停挂机操作（读到的是软件界面文字，按键会落在错误位置）…请把游戏窗口露出来",
+                                        "window_gone" => "游戏窗口已关闭或已重启：当前捕获拍的是整个桌面，画面里没有游戏，已暂停挂机操作（不再按键）…请重新启动游戏，窗口就绪后会自动接管",
+                                        _ => "游戏窗口被其他窗口遮挡：已暂停挂机操作（桌面复制拍的是整屏，被遮挡时识别到的是别的窗口画面）…请把游戏窗口露出来",
+                                    },
                                     LogLevel.Warn);
                             }
                             RecordPerf(roundStartTick, actionStartMs);
@@ -2295,9 +2310,17 @@ public sealed class BotEngine : IDisposable
         {
             if (OwnWindowGuard.LooksLikeOwnGui(ocr))
                 _lastObsUntrustedReason = "own_gui";
-            else if (IsDesktopWideCapture() &&
-                     _window is { } coverWin && GameWindow.IsClientCovered(coverWin.Handle))
-                _lastObsUntrustedReason = "covered";
+            else if (IsDesktopWideCapture())
+            {
+                // 整屏捕获不依赖游戏窗口是否有效：游戏退出后它照样出帧（拍的是桌面或别的窗口），
+                // 既有的"无新帧 → 窗口没了"停机链路（WaitForFreshFrameAsync）根本走不到，
+                // 于是引擎会以为游戏还在、继续对着桌面按 A（2026-11-29 实机：游戏进程已不存在，
+                // 挂机仍在按 A）。先判窗口存活，再判遮挡。
+                if (_window is null || !GameWindow.IsGameWindowAlive(_window.Handle))
+                    _lastObsUntrustedReason = "window_gone";
+                else if (GameWindow.IsClientCovered(_window.Handle))
+                    _lastObsUntrustedReason = "covered";
+            }
         }
         // 挂机智能自动采样（仅当开启且非手动采样场景自身时触发，避免双写）：
         // 统一经过黑屏/重复/反标清洗，以无损 PNG + 标准 YOLO/OCR/未知页提示词写入 data\samples\。
@@ -2407,11 +2430,35 @@ public sealed class BotEngine : IDisposable
     /// 当前捕获是否"拍整屏"（桌面复制 / 侧车 dxgi 后端）。
     /// 只有这类捕获会被别的窗口遮挡影响：WGC 窗口捕获与 PrintWindow 取的都是游戏自己的窗口内容，
     /// 被遮挡照样可用，所以不能对它们做遮挡暂停，否则用户把界面摆在游戏上就会被无辜停掉。
+    /// 注意侧车跑在 <see cref="CaptureHost"/> 里——旧实现只判 <c>Provider is SidecarCaptureProvider</c>，
+    /// 而 Provider 永远是宿主本身，于是侧车 dxgi 的遮挡判定从未生效（2026-11-29 复查）。
     /// </summary>
-    private bool IsDesktopWideCapture() =>
-        Observation.Provider is DxgiDesktopCaptureVortice
-        || (Observation.Provider is Vision.Sidecar.SidecarCaptureProvider sc
-            && string.Equals(sc.Backend, "dxgi", StringComparison.OrdinalIgnoreCase));
+    private bool IsDesktopWideCapture()
+    {
+        if (Observation.Provider is DxgiDesktopCaptureVortice) return true;
+        var sidecar = (Observation.Provider as CaptureHost)?.Sidecar;
+        return sidecar is not null && SidecarBackendIsDesktopWide(sidecar.Backend);
+    }
+
+    /// <summary>侧车后端是否"拍整屏"（纯函数便于单测）。后端要等第一帧通知才填（auto 可能是 wgc），
+    /// 未知时按整屏对待：这条路径只决定"要不要多判一道遮挡/窗口存活"，误判的代价是短暂停手，
+    /// 漏判的代价是对着别人的窗口连按 A。</summary>
+    internal static bool SidecarBackendIsDesktopWide(string? backend) =>
+        backend is not { Length: > 0 } || string.Equals(backend, "dxgi", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>停靠黑帧日志里描述当前捕获链路（说明它为什么看不见屏外的游戏窗口）。</summary>
+    private string DescribeCaptureKindForPark()
+    {
+        var sidecar = (Observation.Provider as CaptureHost)?.Sidecar;
+        if (sidecar is not null)
+            return $"Rust sidecar（{sidecar.Backend ?? "auto"}）";
+        return Observation.Provider switch
+        {
+            GdiWindowCapture => "GDI PrintWindow",
+            DxgiDesktopCaptureVortice => "DXGI 桌面复制",
+            _ => Observation.Provider?.GetType().Name ?? "未知",
+        };
+    }
 
     /// <summary>
     /// 采样判定一帧是否接近全黑（RGB 均 &lt;8 的采样点 ≥99%）。
