@@ -35,9 +35,9 @@ jobs:
           $v = $xml.Project.PropertyGroup.Version
           Write-Output "version=$v"
 
-      # 侧车随包分发（2026-11-29）：zip 里多出 vision\ 与 models\，解压后即可在设置里勾选。
-      # 主 exe 仍是单文件、更新通道（裸 exe/差量补丁/R2）完全不变；自动更新的用户只换 exe，
-      # 想要侧车需手动下一次 zip（zip 本来就是新装用户的入口）。
+      # 侧车（2026-11-29）：先在 CI 编出 vision-svc.exe，再通过 -p:SidecarExe 内嵌进主 exe。
+      # 用户勾选开关时由 SidecarInstaller 释放到 data\vision 并启动，本机不需要装 Rust；
+      # 自动更新只换 exe 的用户也能用。更新通道（裸 exe/差量补丁/R2）完全不变。
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -52,6 +52,11 @@ jobs:
       - name: Build vision-svc
         run: cargo build --release --manifest-path rust/Cargo.toml
 
+      - name: Verify sidecar artifact
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'rust\target\release\vision-svc.exe')) { throw '缺少 vision-svc.exe（cargo 构建产物）' }
+
       - name: Publish
         run: >
           dotnet publish src/EfootballBot
@@ -62,57 +67,18 @@ jobs:
           -p:EnableCompressionInSingleFile=true
           -p:IncludeNativeLibrariesForSelfExtract=true
           -p:DebugType=embedded
+          -p:SidecarExe=${{ github.workspace }}\rust\target\release\vision-svc.exe
           -o publish
-
-      # vision\vision-svc.exe + 同目录 onnxruntime.dll + models\：
-      # - 侧车是独立进程，load-dynamic 需要磁盘上的 ORT DLL（单文件发布只在运行时解压，侧车拿不到）
-      # - 主 exe 的模型是内嵌的，侧车读不到，必须给一份磁盘目录（SidecarModelLocator 找 exe 同级 models）
-      # - ORT 用主程序同版本的 CPU 包（Microsoft.ML.OnnxRuntime 1.31.0）；
-      #   DirectML 原生包停更于 1.24.4、无法与 1.31 共存，故侧车默认 EP 保持 cpu
-      - name: Bundle vision sidecar
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if (Test-Path 'publish\vision') { Remove-Item 'publish\vision' -Recurse -Force }
-          New-Item -ItemType Directory -Force 'publish\vision' | Out-Null
-          Copy-Item 'rust\target\release\vision-svc.exe' 'publish\vision\' -Force
-
-          $ort = @(Get-ChildItem "$env:USERPROFILE\.nuget\packages\microsoft.ml.onnxruntime\*\runtimes\win-x64\native\onnxruntime.dll" -ErrorAction SilentlyContinue) |
-            Select-Object -First 1
-          if (-not $ort) { throw '找不到 onnxruntime.dll（Microsoft.ML.OnnxRuntime 包未还原？）' }
-          Copy-Item $ort.FullName 'publish\vision\' -Force
-
-          if (Test-Path 'publish\models') { Remove-Item 'publish\models' -Recurse -Force }
-          Copy-Item 'src\EfootballBot\models' 'publish\models' -Recurse
-
-          # 缺一个文件就停：宁可发版失败，也不发出一个勾选后必然失败的包
-          foreach ($f in 'publish\vision\vision-svc.exe',
-                         'publish\vision\onnxruntime.dll',
-                         'publish\models\v6\PP-OCRv6_det_small.onnx',
-                         'publish\models\v6\PP-OCRv6_rec_small.onnx',
-                         'publish\models\v6\ppocrv6_small_dict.txt',
-                         'publish\models\yolo\yolo26n.onnx',
-                         'publish\models\yolo\classes.txt') {
-            if (-not (Test-Path $f)) { throw "侧车打包缺文件：$f" }
-          }
-          Get-ChildItem 'publish\vision' | ForEach-Object { Write-Host ("  vision\{0} {1:N0} B" -f $_.Name, $_.Length) }
-          Write-Host ("  models 共 {0:N1} MB" -f ((Get-ChildItem 'publish\models' -Recurse -File | Measure-Object Length -Sum).Sum / 1MB))
 
       - name: Create zip
         shell: pwsh
-        # zip 供新装/手动下载（含侧车与模型）；旧版更新器（≤2.0.2）也认这个资产。
-        # 裸 exe 更新与差量补丁仍只针对 EfootballBot.exe，不受影响。
+        # zip 供新装/手动下载；旧版更新器（≤2.0.2）也认这个资产。
+        # 侧车已内嵌进 exe（勾选开关时自动释放到 data\vision），zip 里不再单独带 vision\models\；
+        # 模型与 ORT 原生库本来就随单文件发布解压到运行目录，侧车直接复用。
         run: |
           $ErrorActionPreference = 'Stop'
-          Compress-Archive -Path publish\EfootballBot.exe, publish\vision, publish\models `
-            -DestinationPath publish\efootball-bot-win-x64.zip -Force
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zipPath = (Resolve-Path 'publish\efootball-bot-win-x64.zip').Path
-          $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
-          Write-Host ("zip: {0:N1} MB, {1} entries" -f ((Get-Item $zipPath).Length / 1MB), $zip.Entries.Count)
-          $zip.Entries | Where-Object { $_.FullName -notmatch '^models/.+/' } |
-            ForEach-Object { Write-Host ("  {0} ({1:N0} B)" -f $_.FullName, $_.Length) }
-          $zip.Dispose()
+          Compress-Archive -Path publish\EfootballBot.exe -DestinationPath publish\efootball-bot-win-x64.zip -Force
+          Write-Host ("exe: {0:N0} B, zip: {1:N1} MB" -f (Get-Item 'publish\EfootballBot.exe').Length, ((Get-Item 'publish\efootball-bot-win-x64.zip').Length / 1MB))
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4

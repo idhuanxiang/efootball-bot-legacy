@@ -193,13 +193,20 @@ public partial class MainWindow
                 : health is { Usable: true }
                     ? "自检通过（exe/模型齐全，开始挂机时验证出帧）"
                     : sidecarExe is null
-                        ? @"未找到 vision-svc.exe（rust\build.bat 构建后放到程序目录）"
+                        ? "未找到 vision-svc.exe（完整包会在勾选时自动释放；本地构建请先 cargo build）"
                         : "已就绪（开始挂机时自检）";
     }
 
     private void ChkVisionSidecar_Changed(object sender, RoutedEventArgs e)
     {
         if (_loadingConfig || _cfg is null || TxtVisionSidecarState is null) return;
+        // 勾上时释放内嵌侧车（1MB 级，瞬间完成），并清掉上次自检结论，避免一直显示「未通过」
+        if (ChkVisionSidecar.IsChecked == true)
+        {
+            if (EfootballBot.Core.Vision.Sidecar.VisionSidecarLocator.Locate(_cfg.VisionSidecar.ExePath) is null)
+                EfootballBot.Core.Vision.Sidecar.SidecarInstaller.EnsureInstalled();
+            EfootballBot.Core.Vision.Sidecar.VisionSidecarSelfCheck.Reset();
+        }
         RefreshVisionSidecarState();
     }
 

@@ -104,11 +104,12 @@ public sealed class VisionSidecarClient : IAsyncDisposable
     public static async Task<VisionSidecarClient> StartAsync(
         VisionSidecarConfig cfg, nint hwnd, int width, int height, CancellationToken ct = default)
     {
-        var exe = VisionSidecarLocator.Locate(cfg.ExePath);
+        // 官方包自带内嵌侧车：未找到时先释放到 data\vision（本地开发构建没有内嵌资源则返回 null）
+        var exe = VisionSidecarLocator.Locate(cfg.ExePath) ?? SidecarInstaller.EnsureInstalled();
         if (exe is null)
         {
             throw new FileNotFoundException(
-                "找不到 vision-svc.exe（先跑 rust 侧 cargo build --release，或在配置 VisionSidecar.ExePath 指定路径）");
+                "找不到 vision-svc.exe（官方完整包会自动释放；本地构建请先 cargo build --release，或在配置 VisionSidecar.ExePath 指定路径）");
         }
 
         var pipeName = $"EfootballBot-Vision-{Guid.NewGuid():N}";
@@ -127,6 +128,13 @@ public sealed class VisionSidecarClient : IAsyncDisposable
         psi.ArgumentList.Add(pipeName);
         psi.ArgumentList.Add("--parent");
         psi.ArgumentList.Add(Environment.ProcessId.ToString());
+        // 单文件发布时 ORT 原生库在运行时解压目录（AppContext.BaseDirectory），侧车在自己目录
+        // 找不到 onnxruntime.dll；显式通过环境变量指过去，省得随包再放一份 16MB 的 DLL。
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ORT_DYLIB_PATH")))
+        {
+            var ort = Path.Combine(AppContext.BaseDirectory, "onnxruntime.dll");
+            if (File.Exists(ort)) psi.Environment["ORT_DYLIB_PATH"] = ort;
+        }
         // auto/dml 都传 dml：sidecar 内 DML 初始化失败会自行回落 CPU（见 infer::commit_session）
         var ep = string.IsNullOrWhiteSpace(cfg.Ep) ? "cpu" : cfg.Ep.Trim().ToLowerInvariant();
         psi.ArgumentList.Add("--ep");
@@ -563,6 +571,8 @@ public static class VisionSidecarLocator
             Path.Combine(exeDir, "vision-svc.exe"),
             Path.Combine(exeDir, "vision", "vision-svc.exe"),
             Path.Combine(AppContext.BaseDirectory, "vision-svc.exe"),
+            // 官方包内嵌侧车释放位置（SidecarInstaller）：自动更新只换 exe 的用户也能用
+            Path.Combine(AppPaths.DataDir, "vision", "vision-svc.exe"),
         };
 
         var dir = new DirectoryInfo(exeDir);

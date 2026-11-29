@@ -125,6 +125,14 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Rust 侧车（CI 用 -p:SidecarExe=<cargo 产物> 传入）：内嵌进主 exe，用户勾选
+         「交给 vision-svc」时由 SidecarInstaller 释放到 data\vision 并启动，本机不需要装 Rust，
+         自动更新只换 exe 的用户也能用。普通本地构建没有该属性时跳过（保持旧的「请先 cargo build」）。 -->
+    <EmbeddedResource Include="$(SidecarExe)" LogicalName="EfootballBot.vision.vision-svc.exe"
+                      Condition="'$(SidecarExe)' != '' and Exists('$(SidecarExe)')" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- 更新日志（仓库根 CHANGELOG.md）内嵌进程序集：更新页的「更新日志」模块要能离线翻看
          全部历史版本，不能依赖联网拉 GitHub（国内常被墙）。发版流程本就要求先写 CHANGELOG，
          所以这份内容与 Release 正文同源。 -->
