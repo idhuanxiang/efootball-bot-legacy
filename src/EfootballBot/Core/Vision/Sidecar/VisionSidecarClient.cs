@@ -340,7 +340,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
         {
             reply = await SendAsync(new VisionMsg
             {
-                Cmd = "observe",
+                Cmd = "observe_frame",
                 Src = "capture",
                 Ocr = wantOcr,
                 Detect = wantDetect,
@@ -362,7 +362,7 @@ public sealed class VisionSidecarClient : IAsyncDisposable
                 }
                 reply = await SendAsync(new VisionMsg
                 {
-                    Cmd = "observe",
+                    Cmd = "observe_frame",
                     UpSeq = (ulong)seq,
                     Ocr = wantOcr,
                     Detect = wantDetect,

@@ -2294,7 +2294,7 @@ public sealed class BotEngine : IDisposable
             }
         }
         // ---------------- 事件派发 ----------------
-        bool yoloOn = _perception.YoloEnabled;
+        bool yoloOn = _perception!.YoloEnabled;
         string summary = $"OCR {ocr.Words.Count} 词" + (yoloOn ? $" / 检测 {dets.Count} 框" : "");
         var evidence = dets.Select(d => $"{d.ClassName} {d.Score:F2}").Take(8).ToList();
         ScreenChanged?.Invoke(new ScreenEvent

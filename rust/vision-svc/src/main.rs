@@ -1006,7 +1006,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                "observe" => {
+                "observe_frame" => {
                     // 一次往返：帧指纹（必算）+ 可选 YOLO / OCR。
                     // 合并后主进程不必再为「静帧判定」和「检测」各扫/传一次帧；
                     // 帧仍走 src=capture 零拷贝或上传帧环，协议与 ocr/detect 完全一致。
@@ -1200,7 +1200,7 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                             }
 
                             if !fatal {
-                                let mut ev = Msg::ev("observe");
+                                let mut ev = Msg::ev("observe_frame");
                                 ev.id = id;
                                 ev.ms = Some(t.elapsed().as_secs_f64() * 1000.0);
                                 ev.prep_ms = Some(prep_ms);
