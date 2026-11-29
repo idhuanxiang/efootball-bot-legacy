@@ -3,6 +3,7 @@ using EfootballBot.Core.Capture;
 using EfootballBot.Core.Config;
 using EfootballBot.Core.System;
 using EfootballBot.Core.Vision;
+using EfootballBot.Core.Vision.Yolo;
 
 namespace EfootballBot.Core.Observation;
 
@@ -28,6 +29,23 @@ public sealed class ObservationService : IDisposable
     private long _lastOcrTick;
     private readonly List<DateTime> _rebuildTimes = new();
 
+    // ---- observe 合并（可选）：侧车捕获在跑时由 BotEngine 注入 ----
+    private Func<FrameData, SidecarObserveRequest, CancellationToken, Task<SidecarObserveResult?>>? _sidecarObserver;
+    private int _sidecarObserveFailures;
+    private IReadOnlyList<YoloDetection>? _roundDets;
+    private FrameData? _roundDetsFrame;
+    private readonly object _detsGate = new();
+
+    /// <summary>
+    /// 侧车 observe 钩子：注入后每轮只发一次请求，同时拿帧指纹 +（可选）YOLO/OCR。
+    /// 返回 null 或抛异常时立即回退旧的进程内链路；连续失败会自动摘掉钩子。
+    /// </summary>
+    public Func<FrameData, SidecarObserveRequest, CancellationToken, Task<SidecarObserveResult?>>? SidecarObserver
+    {
+        get => _sidecarObserver;
+        set { _sidecarObserver = value; _sidecarObserveFailures = 0; }
+    }
+
     /// <summary>帧陈旧阈值：节流 2000ms/帧，10s 无新帧判定捕获中断。</summary>
     private const int StaleFrameMs = 10_000;
     private DateTime _lastCaptureRestart = DateTime.MinValue;
@@ -49,6 +67,23 @@ public sealed class ObservationService : IDisposable
     public OcrResult LatestOcr => _lastOcr;
     public long LastOcrTick => _lastOcrTick;
     public ICaptureProvider Provider => _provider;
+
+    /// <summary>
+    /// 取走本轮 observe 顺带得到的检测结果（仅当它属于这一帧）。
+    /// 返回 null 表示这一轮得自己跑检测（侧车未启用/未请求/失败）。
+    /// </summary>
+    public IReadOnlyList<YoloDetection>? TakeRoundDetections(FrameData frame)
+    {
+        lock (_detsGate)
+        {
+            var dets = _roundDetsFrame is not null && ReferenceEquals(_roundDetsFrame, frame)
+                ? _roundDets
+                : null;
+            _roundDetsFrame = null;
+            _roundDets = null;
+            return dets;
+        }
+    }
 
     public ObservationService(ICaptureProvider provider, OcrRecognizer ocr, AppConfig cfg)
     {
@@ -403,6 +438,66 @@ public sealed class ObservationService : IDisposable
 
         long now = Environment.TickCount64;
 
+        // ---- observe 合并路径：一次往返拿帧指纹 +（可选）YOLO/OCR ----
+        // 只在侧车捕获在跑时启用；任何异常/空结果都回退下面的进程内链路。
+        if (SidecarObserver is { } sidecar)
+        {
+            bool ocrDue = now - _lastOcrTick >= ocrIntervalMs || _lastOcr is null;
+            long tSide = Environment.TickCount64;
+            SidecarObserveResult? r = null;
+            try
+            {
+                r = await sidecar(f, new SidecarObserveRequest(ocrDue, true, _osdMaskRects), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                LogInternal($"[sidecar] observe 失败：{ex.Message}", LogLevel.Warn);
+            }
+            if (r is not null)
+            {
+                _sidecarObserveFailures = 0;
+                if (r.DetectDone)
+                {
+                    lock (_detsGate)
+                    {
+                        _roundDetsFrame = f;
+                        _roundDets = r.Detections;
+                    }
+                }
+                if (!ocrDue)
+                {
+                    _lastOcrFrame = f;
+                    return new ObserveResult(f, _lastOcr, frameWaitMs, 0, 0);
+                }
+                // 静帧去重：指纹来自侧车（同算法），命中直接复用上次识别
+                if (_lastOcrHash is { } prevHash && prevHash == r.Hash)
+                {
+                    _lastOcrTick = Environment.TickCount64;
+                    _lastOcrFrame = f;
+                    return new ObserveResult(f, _lastOcr, frameWaitMs, 0, 0);
+                }
+                var ocr = r.Ocr ?? await _ocr.RecognizeAsync(f, ct);
+                var nextMasks = ocr.OsdMaskRects.Count > 0 ? ocr.OsdMaskRects : null;
+                if (!MaskRectsEqual(_osdMaskRects, nextMasks))
+                    _osdMaskRects = nextMasks;
+                _lastOcrFrame = f;
+                _lastOcr = ocr;
+                _lastOcrHash = r.Hash; // 指纹由侧车算好，省掉主进程每帧全帧扫描
+                _lastOcrTick = Environment.TickCount64;
+                return new ObserveResult(f, ocr, frameWaitMs, 0,
+                    Environment.TickCount64 - tSide);
+            }
+            if (++_sidecarObserveFailures >= 2)
+            {
+                SidecarObserver = null;
+                LogInternal("[sidecar] observe 连续失败，已回退进程内观察链", LogLevel.Warn);
+            }
+        }
+
         if (now - _lastOcrTick < ocrIntervalMs && _lastOcr is not null)
             return new ObserveResult(f, _lastOcr, frameWaitMs, 0, 0);
 
@@ -554,3 +649,17 @@ public sealed class GameWindowClosedException(string message) : InvalidOperation
 /// </summary>
 public readonly record struct ObserveResult(
     FrameData Frame, OcrResult Ocr, long FrameWaitMs, long HashMs, long OcrMs);
+
+/// <summary>observe 请求：WantOcr 由 OCR 节流决定；WantDetect 表示希望顺带跑检测。</summary>
+public readonly record struct SidecarObserveRequest(
+    bool WantOcr, bool WantDetect, IReadOnlyList<OcrMaskRect>? Masks);
+
+/// <summary>
+/// observe 结果：<see cref="Hash"/> 必填；<see cref="DetectDone"/> = false 表示这一轮检测
+/// 没走侧车（缓存无效，调用方仍应自行检测）。
+/// </summary>
+public sealed record SidecarObserveResult(
+    ulong Hash,
+    OcrResult? Ocr,
+    IReadOnlyList<YoloDetection>? Detections,
+    bool DetectDone);

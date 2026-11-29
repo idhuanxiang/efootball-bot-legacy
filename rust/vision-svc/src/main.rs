@@ -513,6 +513,61 @@ fn ocr_test(args: &Args, png: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// 帧内容指纹：与 C# `ObservationService.HashBgra` 同算法（FNV-1a 64、隔行采样、
+/// 归一化遮罩矩形跳过）。两边算出的值不要求跨实现相等，但同一实现内必须稳定——
+/// 一旦口径不一致，静帧去重就会持续误判。
+fn fnv1a_frame_hash(
+    data: &[u8],
+    w: u32,
+    h: u32,
+    stride: u32,
+    masks: &[[f32; 4]],
+) -> u64 {
+    const OFFSET: u64 = 14695981039346656037;
+    const PRIME: u64 = 1099511628211;
+    if data.len() < 8 || (data.len() & 3) != 0 || w == 0 || h == 0 {
+        return OFFSET ^ data.len() as u64;
+    }
+    let w_us = w as usize;
+    let rows = ((data.len() / 4) / w_us).min(h as usize).max(1);
+    let mut hash = OFFSET ^ data.len() as u64;
+
+    let clipped: Vec<(usize, usize, usize, usize)> = masks
+        .iter()
+        .take(16)
+        .map(|r| {
+            let x0 = ((r[0] * w as f32).floor().max(0.0) as i64).clamp(0, w as i64) as usize;
+            let x1 = ((r[2] * w as f32).ceil().max(0.0) as i64).clamp(0, w as i64) as usize;
+            let y0 = ((r[1] * rows as f32).floor().max(0.0) as i64).clamp(0, rows as i64) as usize;
+            let y1 = ((r[3] * rows as f32).ceil().max(0.0) as i64).clamp(0, rows as i64) as usize;
+            (x0, y0, x1, y1)
+        })
+        .collect();
+
+    let stride = stride as usize;
+    let mut y = 0usize;
+    while y < rows {
+        let row_base = y * stride;
+        for x in 0..w_us {
+            if clipped
+                .iter()
+                .any(|&(x0, y0, x1, y1)| y >= y0 && y < y1 && x >= x0 && x < x1)
+            {
+                continue;
+            }
+            let i = row_base + x * 4;
+            if i + 4 > data.len() {
+                break;
+            }
+            let px = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+            hash ^= px as u64;
+            hash = hash.wrapping_mul(PRIME);
+        }
+        y += 2;
+    }
+    hash
+}
+
 fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
     let mut conn = pipe::PipeConn::connect(&name, Duration::from_secs(20))?;
     pipe::spawn_parent_watchdog(args.parent);
@@ -974,6 +1029,240 @@ fn serve(args: &Args, name: String) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+                "observe" => {
+                    // 一次往返：帧指纹（必算）+ 可选 YOLO / OCR。
+                    // 合并后主进程不必再为「静帧判定」和「检测」各扫/传一次帧；
+                    // 帧仍走 src=capture 零拷贝或上传帧环，协议与 ocr/detect 完全一致。
+                    let t = Instant::now();
+                    let dir = shared.models_dir.lock().unwrap().clone();
+                    let want_ocr = msg.ocr.unwrap_or(false);
+                    let want_detect = msg.detect.unwrap_or(false);
+                    let from_capture = msg.src.as_deref() == Some("capture");
+                    let from_ring: Option<(Vec<u8>, u32, u32, u32)> = if from_capture {
+                        let mut g = shared.ring.lock().unwrap();
+                        g.as_mut().and_then(|r| r.read_latest())
+                    } else {
+                        None
+                    };
+                    let snap = {
+                        let up_name = shared.up.lock().unwrap().clone();
+                        let uploaded: Option<(Vec<u8>, u32, u32, u32)> =
+                            if from_capture || up_name.is_empty() {
+                                None
+                            } else {
+                                let mut guard = shared.up_reader.lock().unwrap();
+                                if guard.is_none() {
+                                    if let Ok(r) = shm::FrameRingReader::open(&up_name) {
+                                        *guard = Some(r);
+                                    }
+                                }
+                                guard.as_mut().and_then(|r| r.read(msg.up_seq.unwrap_or(0)))
+                            };
+                        if msg.up_seq.is_some() && !from_capture {
+                            uploaded
+                        } else {
+                            from_ring.or(uploaded).or_else(|| {
+                                shared
+                                    .last
+                                    .lock()
+                                    .unwrap()
+                                    .clone()
+                                    .map(|s| (s.bgra.clone(), s.w, s.h, s.stride))
+                            })
+                        }
+                    };
+                    shared.want_frames.store(true, Ordering::Relaxed);
+                    match snap {
+                        None => {
+                            let reason = if msg.up_seq.is_some() && !from_capture {
+                                "无法读取上传帧（up_seq 不可用或共享内存未就绪）"
+                            } else {
+                                "还没有可用帧"
+                            };
+                            conn.send(&Msg::err(id, reason).to_line())?;
+                        }
+                        Some(s) => {
+                            let t_hash = Instant::now();
+                            let masks = msg.mask.clone().unwrap_or_default();
+                            let hash = fnv1a_frame_hash(&s.0, s.1, s.2, s.3, &masks);
+                            let hash_ms = t_hash.elapsed().as_secs_f64() * 1000.0;
+                            let img = preproc::Bgra { data: &s.0, w: s.1, h: s.2, stride: s.3 };
+                            let mut words: Option<Vec<proto::Word>> = None;
+                            let mut boxes: Option<Vec<proto::Detection>> = None;
+                            let mut info = format!("hash {hash_ms:.1}ms");
+                            let mut prep_ms = 0.0f64;
+                            let mut infer_ms = 0.0f64;
+                            let mut post_ms = 0.0f64;
+                            let mut fatal = false;
+
+                            if want_detect {
+                                if dir.is_empty() {
+                                    conn.send(
+                                        &Msg::err(id, "未提供 models 目录（init.models）").to_line(),
+                                    )?;
+                                    fatal = true;
+                                } else {
+                                    {
+                                        let mut y = shared.yolo.lock().unwrap();
+                                        if y.is_none() {
+                                            let paths = infer::ModelPaths::from_dir(&dir);
+                                            match paths.yolo.clone() {
+                                                Some(model) => match infer::YoloEngine::new(
+                                                    &model,
+                                                    paths.classes.as_deref(),
+                                                    yolo_threads(),
+                                                    infer::Ep::from_name(&args.ep),
+                                                ) {
+                                                    Ok(e) => *y = Some(e),
+                                                    Err(e) => {
+                                                        conn.send(
+                                                            &Msg::err(
+                                                                id,
+                                                                format!("YOLO 加载失败: {e}"),
+                                                            )
+                                                            .to_line(),
+                                                        )?;
+                                                        fatal = true;
+                                                    }
+                                                },
+                                                None => {
+                                                    conn.send(
+                                                        &Msg::err(
+                                                            id,
+                                                            "models/yolo/yolo26n.onnx 不存在",
+                                                        )
+                                                        .to_line(),
+                                                    )?;
+                                                    fatal = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !fatal {
+                                        let mut y = shared.yolo.lock().unwrap();
+                                        let engine = y.as_mut().unwrap();
+                                        match engine.detect(&img, 0.25, 0.45) {
+                                            Ok(dets) => {
+                                                prep_ms = engine.last_prep_ms;
+                                                infer_ms = engine.last_infer_ms;
+                                                post_ms = engine.last_post_ms;
+                                                info.push_str(&format!(
+                                                    " · yolo {:.1}ms {} 框",
+                                                    engine.last_ms,
+                                                    dets.len()
+                                                ));
+                                                boxes = Some(
+                                                    dets.iter()
+                                                        .map(|d| proto::Detection {
+                                                            c: d.c,
+                                                            s: d.s,
+                                                            x: d.x,
+                                                            y: d.y,
+                                                            w: d.w,
+                                                            h: d.h,
+                                                        })
+                                                        .collect(),
+                                                );
+                                            }
+                                            Err(e) => {
+                                                conn.send(
+                                                    &Msg::err(id, format!("YOLO 失败: {e}"))
+                                                        .to_line(),
+                                                )?;
+                                                fatal = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !fatal && want_ocr {
+                                if dir.is_empty() {
+                                    conn.send(
+                                        &Msg::err(id, "未提供 models 目录（init.models）").to_line(),
+                                    )?;
+                                    fatal = true;
+                                } else {
+                                    {
+                                        let mut eng = shared.ocr.lock().unwrap();
+                                        if eng.is_none() {
+                                            let paths = infer::ModelPaths::from_dir(&dir);
+                                            match infer::OcrEngine::new(
+                                                &paths,
+                                                960,
+                                                ocr_threads(),
+                                                infer::Ep::from_name(&args.ep),
+                                            ) {
+                                                Ok(e) => *eng = Some(e),
+                                                Err(e) => {
+                                                    conn.send(
+                                                        &Msg::err(
+                                                            id,
+                                                            format!("模型加载失败: {e}"),
+                                                        )
+                                                        .to_line(),
+                                                    )?;
+                                                    fatal = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !fatal {
+                                        let mut eng = shared.ocr.lock().unwrap();
+                                        let engine = eng.as_mut().unwrap();
+                                        match engine.recognize(&img) {
+                                            Ok(ws) => {
+                                                prep_ms = engine.last_prep_ms;
+                                                infer_ms = engine.last_infer_ms;
+                                                post_ms = engine.last_post_ms;
+                                                info.push_str(&format!(
+                                                    " · ocr {:.1}ms {} 词",
+                                                    engine.last_det_ms + engine.last_rec_ms,
+                                                    ws.len()
+                                                ));
+                                                words = Some(
+                                                    ws.iter()
+                                                        .map(|w| proto::Word {
+                                                            t: w.text.clone(),
+                                                            x: w.x,
+                                                            y: w.y,
+                                                            w: w.w,
+                                                            h: w.h,
+                                                            s: w.score,
+                                                        })
+                                                        .collect(),
+                                                );
+                                            }
+                                            Err(e) => {
+                                                conn.send(
+                                                    &Msg::err(id, format!("OCR 失败: {e}"))
+                                                        .to_line(),
+                                                )?;
+                                                fatal = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !fatal {
+                                let mut ev = Msg::ev("observe");
+                                ev.id = id;
+                                ev.ms = Some(t.elapsed().as_secs_f64() * 1000.0);
+                                ev.prep_ms = Some(prep_ms);
+                                ev.infer_ms = Some(infer_ms);
+                                ev.post_ms = Some(post_ms);
+                                ev.hash = Some(hash);
+                                ev.w = Some(s.1);
+                                ev.h = Some(s.2);
+                                ev.text = Some(info);
+                                ev.words = words;
+                                ev.boxes = boxes;
+                                conn.send(&ev.to_line())?;
+                            }
+                        }
+                    }
+                }
                 "preview" => {
                     conn.send(&Msg::ack(id, None).to_line())?;
                 }
@@ -1136,4 +1425,33 @@ fn spawn_capture_thread(
         }
         let _ = ev_tx.send(Msg::log("Info", "捕获线程退出".to_string()));
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fnv1a_frame_hash;
+
+    #[test]
+    fn frame_hash_is_stable_and_respects_masks() {
+        let (w, h) = (8u32, 4u32);
+        let stride = w * 4;
+        let mut fx = vec![0u8; (w * h * 4) as usize];
+        for (i, b) in fx.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+
+        // 同帧同遮罩 → 同指纹
+        let a = fnv1a_frame_hash(&fx, w, h, stride, &[]);
+        assert_eq!(a, fnv1a_frame_hash(&fx, w, h, stride, &[]));
+
+        // 全帧遮罩：所有像素被跳过，碰巧等于「只有种子」的退化值
+        let all = fnv1a_frame_hash(&fx, w, h, stride, &[[0.0, 0.0, 1.0, 1.0]]);
+        assert_ne!(a, all);
+
+        // 遮罩内任改一像素不影响指纹；不遮罩时则会变
+        let mut changed = fx.clone();
+        changed[0] = changed[0].wrapping_add(1);
+        assert_eq!(all, fnv1a_frame_hash(&changed, w, h, stride, &[[0.0, 0.0, 1.0, 1.0]]));
+        assert_ne!(a, fnv1a_frame_hash(&changed, w, h, stride, &[]));
+    }
 }

@@ -625,6 +625,7 @@ public sealed class BotEngine : IDisposable
                         if (Capture.SidecarActive && !Capture.IsRunning)
                         {
                             _sidecarCaptureGivenUp = true;
+                            Observation.SidecarObserver = null;
                             LogInternal("vision-svc 捕获进程已退出，自动切回进程内捕获", LogLevel.Warn);
                             var fw = Observation.LatestFrame?.Width ?? 0;
                             var fh = Observation.LatestFrame?.Height ?? 0;
@@ -1553,6 +1554,28 @@ public sealed class BotEngine : IDisposable
     }
 
     /// <summary>
+    /// observe 合并钩子：一次往返返回帧指纹 +（可选）YOLO/OCR。
+    /// 只在「这一帧就是侧车刚捕获的帧」时生效，其余情况返回 null 交给进程内链路。
+    /// </summary>
+    private async Task<SidecarObserveResult?> ObserveViaSidecarAsync(
+        FrameData frame, SidecarObserveRequest req, CancellationToken ct)
+    {
+        var client = Vision.Sidecar.VisionSidecarRuntime.SharedClient;
+        if (client is not { IsDisconnected: false }) return null;
+        if (!Vision.Sidecar.VisionSidecarRuntime.MatchesCapturedFrame(frame)) return null;
+
+        bool wantOcr = req.WantOcr && _cfg.OcrEngine == OcrEngineKind.Sidecar;
+        bool wantDetect = req.WantDetect && _cfg.Yolo.Enabled && _cfg.VisionSidecar.UseForYolo;
+        var r = await client.ObserveAsync(frame, fromCapture: true, wantOcr, wantDetect, req.Masks, ct)
+            .ConfigureAwait(false);
+        if (r is null) return null;
+
+        var ocr = r.Words is null ? null : new OcrResult(r.Words, frame.Width, frame.Height);
+        var dets = r.Boxes is null ? null : SidecarDetector.MapDetections(r.Boxes);
+        return new SidecarObserveResult(r.Hash, ocr, dets, r.Boxes is not null);
+    }
+
+    /// <summary>
     /// 按配置启动捕获后端，失败逐级降级：WGC / DXGI（按配置优先）→ GDI PrintWindow 兜底。
     /// WGC 在无硬件 GPU（WARP）时被 WindowCapture 拒绝启动——WGC 帧池建在 WARP 设备上
     /// 会确定性触发 dwm.exe (d3d10warp.dll) 崩溃（系统卡死黑屏），降级链保证任何环境
@@ -1561,6 +1584,8 @@ public sealed class BotEngine : IDisposable
     private async Task StartCaptureAsync(int w, int h)
     {
         var failures = new List<string>();
+        // observe 合并钩子只对「侧车捕获在跑」有效：换捕获链路时先摘掉，成功再挂回。
+        Observation.SidecarObserver = null;
         // —— 方案 A：Rust sidecar 接管捕获（默认路径；启动自检失败则静默回退原 WGC/DXGI/GDI 链）——
         if (_cfg.VisionSidecar.Enabled && _cfg.VisionSidecar.UseForCapture && !_sidecarCaptureGivenUp)
         {
@@ -1598,6 +1623,7 @@ public sealed class BotEngine : IDisposable
                     try { _gdi?.Stop(); } catch { }
                     Observation.AttachProvider(Capture);
                 }
+                Observation.SidecarObserver = ObserveViaSidecarAsync;
                 LogInternal("Rust sidecar 捕获已就绪（vision-svc 独立进程）", LogLevel.Success);
                 return true;
             }
@@ -2232,7 +2258,10 @@ public sealed class BotEngine : IDisposable
         if (_lastObs is not null && _lastObs.Frame == f && _lastObs.Ocr == ocr)
             return _lastObs;
         long tYolo0 = Environment.TickCount64;
-        var dets = await _perception!.DetectAsync(f, ct);
+        // observe 合并路径已经顺带跑过检测（同一帧、同一侧车进程），直接复用；
+        // 没有缓存（侧车未启用/未请求/失败）才走原来的进程内或独立侧车检测。
+        var dets = Observation.TakeRoundDetections(f);
+        if (dets is null) dets = await _perception!.DetectAsync(f, ct);
         _lastYoloMs = Environment.TickCount64 - tYolo0;
         var obs = new Observation(f, ocr, dets);
         _lastObs = obs;

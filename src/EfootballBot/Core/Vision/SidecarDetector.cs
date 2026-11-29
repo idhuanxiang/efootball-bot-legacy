@@ -47,12 +47,34 @@ internal sealed class SidecarDetector : IDetector
         // 构造时先校验 vision-svc.exe 是否就位，缺失立即抛出以触发回退进程内 YOLO
         if (VisionSidecarRuntime.SharedClient is null && VisionSidecarLocator.Locate(cfg.ExePath) is null)
             throw new global::System.IO.FileNotFoundException("未找到 vision-svc.exe", cfg.ExePath);
+        _classes = ClassNames;
+    }
+
+    // 类别名缓存：SidecarDetector 与 observe 合并路径共用（避免两处各读一遍 classes.txt）
+    private static readonly Lazy<string[]> ClassNamesCache = new(LoadClassNames);
+
+    /// <summary>models/yolo/classes.txt 的类别名（缺失时为空数组，名称退化为 cls{id}）。</summary>
+    internal static string[] ClassNames => ClassNamesCache.Value;
+
+    private static string[] LoadClassNames()
+    {
         var classesPath = AppPaths.FindBundledFile("models", "yolo", "classes.txt");
         // 注意：命名空间 EfootballBot.Core.System 会遮蔽 System.IO，必须写 global::
-        _classes = classesPath is not null && global::System.IO.File.Exists(classesPath)
+        return classesPath is not null && global::System.IO.File.Exists(classesPath)
             ? global::System.IO.File.ReadAllLines(classesPath).Select(l => l.Trim()).Where(l => l.Length > 0).ToArray()
             : Array.Empty<string>();
     }
+
+    internal static string NameOfClass(int id)
+    {
+        var classes = ClassNames;
+        return id >= 0 && id < classes.Length ? classes[id] : $"cls{id}";
+    }
+
+    /// <summary>把 sidecar 原始框映射成 <see cref="YoloDetection"/>（observe 合并路径复用）。</summary>
+    internal static IReadOnlyList<YoloDetection> MapDetections(
+        IEnumerable<(int C, float S, float X, float Y, float W, float H)> raw)
+        => raw.Select(b => new YoloDetection(NameOfClass(b.C), b.C, b.S, b.X, b.Y, b.W, b.H)).ToList();
 
     public string Label => $"yolo26n（vision-svc，{_classes.Length} 类）";
 
