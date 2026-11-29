@@ -26,6 +26,8 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
     public event Action<string, string>? SidecarLog;
 
     public VisionSidecarClient? Client { get; private set; }
+    /// <summary>sidecar 实际使用的捕获后端（"wgc" / "dxgi"；首帧到达后才有值）。</summary>
+    public string? Backend => _backend;
     public bool IsRunning => _loop is { IsCompleted: false };
     public nint Hwnd => _hwnd;
     public DateTime LastFrameAt => _lastFrameAt;
@@ -179,6 +181,7 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
                 if (!_backendLogged && msg.Backend is { Length: > 0 } b)
                 {
                     _backendLogged = true;
+                    _backend = b;
                     SidecarLog?.Invoke("Info", $"sidecar 捕获后端 = {b}");
                 }
                 break;
@@ -187,16 +190,23 @@ public sealed class SidecarCaptureProvider : ICaptureProvider
 
     private bool _blackWarned;
     private bool _backendLogged;
+    /// <summary>sidecar 实际使用的捕获后端（auto 模式可能已从 DXGI 切到 WGC）。</summary>
+    private string? _backend;
 
     private void Publish(FrameData frame)
     {
         // Desktop Duplication 在虚拟显示器/远程会话机器上会稳定返回全黑帧（本仓库
         // BackgroundParker/虚拟显示器那几份 spec 里早有记录）。这里只提醒一次，
-        // 上层 BotEngine 的黑帧校验会据此回退到 WGC。
+        // 上层 BotEngine 的黑帧校验会据此暂停决策等画面恢复。
+        // 注意：后端已经是 WGC 时不存在"回退 WGC"这回事（旧文案就错在这里——日志里
+        // 7 次全是「后端 = wgc」之后的同一条「将回退 WGC」，看日志的人会以为切换没生效）。
         if (!_blackWarned && IsMostlyBlack(frame))
         {
             _blackWarned = true;
-            SidecarLog?.Invoke("Warn", "sidecar 捕获到的画面接近全黑（桌面复制在黑屏/虚拟显示器/远程会话下会这样），将回退 WGC");
+            bool alreadyWgc = string.Equals(_backend, "wgc", StringComparison.OrdinalIgnoreCase);
+            SidecarLog?.Invoke("Warn", alreadyWgc
+                ? "sidecar 捕获到的画面接近全黑（当前已是 WGC 窗口捕获，无需切换；多为加载/切页过渡帧，持续出现请检查游戏窗口是否被遮挡或最小化）"
+                : "sidecar 捕获到的画面接近全黑（桌面复制在黑屏/虚拟显示器/远程会话下会这样），建议改用 WGC 窗口捕获");
         }
 
         _latest = frame;

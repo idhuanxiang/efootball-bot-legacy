@@ -160,6 +160,10 @@ public sealed class BotEngine : IDisposable
     private DateTime _lastSidecarStatAt;
     /// <summary>黑帧暂停告警上次输出时间（30s 节流）。</summary>
     private DateTime _lastBlackLogAt;
+    /// <summary>不可信帧（软件自身界面/游戏被遮挡）暂停告警上次输出时间（30s 节流）。</summary>
+    private DateTime _lastUntrustedLogAt;
+    /// <summary>本轮观测到的帧为何不可信：null=可信，"own_gui"=拍到了本软件界面，"covered"=游戏被遮挡。</summary>
+    private string? _lastObsUntrustedReason;
     /// <summary>陈旧帧告警上次输出时间（5 分钟节流）。</summary>
     private DateTime _lastStaleWarnAt;
     /// <summary>连续识别到掉线重连弹窗的轮数（连不上时按轮次升级日志，连着上就归零）。</summary>
@@ -659,6 +663,24 @@ public sealed class BotEngine : IDisposable
                             _parker.Stop();
                             LogInternal("已自动还原窗口位置并停用本次运行的停靠：放弃隐藏，优先保证挂机可用。" +
                                 "重启电脑修复显卡驱动后，WGC 捕获 + 后台停靠即可兼得", LogLevel.Warn);
+                        }
+                        // 不可信帧防护：拍到的不是游戏（软件自己的窗口在前台/游戏被别的窗口盖住）。
+                        // 这种情况下识别结果与按键必然错位——实机里表现为在聊天窗口上连按 A、
+                        // 把「球员满级 0」「满级换人」这类软件界面文案当成满级提示（一场误报 5 次）。
+                        // 与其猜，不如停手等画面恢复；与黑帧分支同口径，按轮节流只记一条告警。
+                        if (_lastObsUntrustedReason is { } untrusted)
+                        {
+                            if ((DateTime.Now - _lastUntrustedLogAt).TotalSeconds >= 30)
+                            {
+                                _lastUntrustedLogAt = DateTime.Now;
+                                LogInternal(untrusted == "own_gui"
+                                        ? "捕获画面是挂机软件自己的窗口：已暂停挂机操作（读到的是软件界面文字，按键会落在错误位置）…请把游戏窗口露出来"
+                                        : "游戏窗口被其他窗口遮挡：已暂停挂机操作（桌面复制拍的是整屏，被遮挡时识别到的是别的窗口画面）…请把游戏窗口露出来",
+                                    LogLevel.Warn);
+                            }
+                            RecordPerf(roundStartTick, actionStartMs);
+                            await Task.Delay(1000, token);
+                            continue;
                         }
                         // 盲操作防护：捕获产出全黑帧（PrintWindow 取不到屏外 D3D 内容/驱动异常/
                         // 输出属主不匹配）→ 感知全盲，此时的任何"识别"都是噪声。挂起场景决策，
@@ -2263,9 +2285,23 @@ public sealed class BotEngine : IDisposable
         _lastYoloMs = Environment.TickCount64 - tYolo0;
         var obs = new Observation(f, ocr, dets);
         _lastObs = obs;
+        // 帧可信度：这一帧到底是不是"游戏画面"。桌面复制拍整屏，软件自己的窗口或任何聊天/
+        // 浏览器窗口压在游戏上时，帧里就是别人的界面——分类器仍会硬判成 InMatch/LeaguePage，
+        // 于是连按 A、满级计数误报、桌面截图还被当样本写进 data\samples（2026-11-29 实机）。
+        // 判据两条：① OCR 里有 ≥2 条本软件界面专有控件文案；②（仅桌面复制）游戏客户区中心
+        // 的顶层窗口已不是游戏。都不成立才认为这帧可信。
+        _lastObsUntrustedReason = null;
+        if (_requiresGamepad)
+        {
+            if (OwnWindowGuard.LooksLikeOwnGui(ocr))
+                _lastObsUntrustedReason = "own_gui";
+            else if (IsDesktopWideCapture() &&
+                     _window is { } coverWin && GameWindow.IsClientCovered(coverWin.Handle))
+                _lastObsUntrustedReason = "covered";
+        }
         // 挂机智能自动采样（仅当开启且非手动采样场景自身时触发，避免双写）：
         // 统一经过黑屏/重复/反标清洗，以无损 PNG + 标准 YOLO/OCR/未知页提示词写入 data\samples\。
-        if (_cfg.Learning.CollectSuspicious && _requiresGamepad)
+        if (_cfg.Learning.CollectSuspicious && _requiresGamepad && _lastObsUntrustedReason is null)
         {
             var screen = MatchBrain.Classify(dets, ocr,
                 ScreenProbe.CornerHasContent(f),
@@ -2338,6 +2374,9 @@ public sealed class BotEngine : IDisposable
     {
         var cfg = _cfg.Learning;
         if (!cfg.CollectSuspicious) return;
+        // 拍到的是软件自身界面/被遮挡的桌面截图时不落盘：这类帧会被打上 InMatch/LeaguePage
+        // 之类的游戏标签，混进 data\samples 就是把错标样本喂给训练（2026-11-29 实机混进 11 帧）。
+        if (_lastObsUntrustedReason is not null) return;
         long now = Environment.TickCount64;
         int throttleMs = Math.Max(5, cfg.ThrottleSeconds) * 1000;
         lock (_suspiciousDumpTicks)
@@ -2363,6 +2402,16 @@ public sealed class BotEngine : IDisposable
             EmitStats();
         }
     }
+
+    /// <summary>
+    /// 当前捕获是否"拍整屏"（桌面复制 / 侧车 dxgi 后端）。
+    /// 只有这类捕获会被别的窗口遮挡影响：WGC 窗口捕获与 PrintWindow 取的都是游戏自己的窗口内容，
+    /// 被遮挡照样可用，所以不能对它们做遮挡暂停，否则用户把界面摆在游戏上就会被无辜停掉。
+    /// </summary>
+    private bool IsDesktopWideCapture() =>
+        Observation.Provider is DxgiDesktopCaptureVortice
+        || (Observation.Provider is Vision.Sidecar.SidecarCaptureProvider sc
+            && string.Equals(sc.Backend, "dxgi", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// 采样判定一帧是否接近全黑（RGB 均 &lt;8 的采样点 ≥99%）。

@@ -80,7 +80,30 @@ public static class GameWindow
         catch { return false; }
     }
 
+    /// <summary>
+    /// 客户区中心点上最顶层的窗口是否已经不是游戏本身（= 游戏被别的窗口盖住）。
+    ///
+    /// 只在桌面复制类捕获上有意义：DXGI 拍的是整屏，游戏被遮挡时整帧都是别人的画面，
+    /// 识别与按键必然错位（2026-11-29 实机：聊天窗口压在游戏上，OCR 读到的是聊天正文，
+    /// 引擎把它判成 InMatch 一路按 A，满级计数还跟着误报）。
+    /// 句柄无效/取不到信息时返回 false（未知不阻塞），避免因为探测失败把挂机卡死。
+    /// </summary>
+    public static bool IsClientCovered(nint hwnd)
+    {
+        if (hwnd == nint.Zero || !IsWindowVisible(hwnd)) return false;
+        if (!GetClientRect(hwnd, out var rc)) return false;
+        int w = rc.Right - rc.Left, h = rc.Bottom - rc.Top;
+        if (w <= 0 || h <= 0) return false;
+        var center = new POINT { X = w / 2, Y = h / 2 };
+        if (!ClientToScreen(hwnd, ref center)) return false;
+        nint top = WindowFromPoint(new POINT { X = center.X, Y = center.Y });
+        if (top == nint.Zero) return false;
+        return GetAncestor(top, GA_ROOT) != GetAncestor(hwnd, GA_ROOT);
+    }
+
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint h);
+    [DllImport("user32.dll")] private static extern nint WindowFromPoint(POINT pt);
+    [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
     [DllImport("user32.dll")] private static extern bool GetClientRect(nint h, out RECT rc);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(nint h, out RECT rc);
     [DllImport("user32.dll")] private static extern bool ClientToScreen(nint h, ref POINT pt);
@@ -89,6 +112,7 @@ public static class GameWindow
 
     private const uint WM_NULL = 0x0000;
     private const uint SMTO_ABORTIFHUNG = 0x0002;
+    private const uint GA_ROOT = 2;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RECT { public int Left, Top, Right, Bottom; }
