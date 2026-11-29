@@ -1263,6 +1263,9 @@ public partial class MainWindow
         BtnBannerUpdate.IsEnabled = false;
         HideUpdateBanner(); // 下载期间隐藏横幅，避免出现「还在提示更新」的误导
         PbUpdate.Visibility = Visibility.Visible;
+        // 先按整包大小定好量程：连接/等首字节阶段进度条也是「有刻度」的，
+        // 而不是停在默认的 100 空槽上看着像坏了。差量补丁会按补丁实际大小重置。
+        PbUpdate.Maximum = Math.Max(1, _pendingUpdate.TotalBytes);
         PbUpdate.Value = 0;
         TxtUpdateStatus.Text = $"下载 v{_pendingUpdate.Version}…";
 
@@ -1270,7 +1273,13 @@ public partial class MainWindow
         {
             if (p.Total > 0) PbUpdate.Maximum = p.Total;
             PbUpdate.Value = p.Bytes;
-            TxtUpdateStatus.Text = $"下载中 {p.Bytes / 1024} KB / {p.Total / 1024} KB";
+            // 差量流程会先下补丁再本地应用：下满后到进程重启之间还有一段校验/打补丁，
+            // 不能一直显示“下载中 100%”。
+            TxtUpdateStatus.Text = p.Total > 0 && p.Bytes >= p.Total
+                ? "下载完成，正在校验并应用更新…"
+                : p.Total > 0
+                    ? $"下载中 {p.Bytes / 1048576.0:F1} MB / {p.Total / 1048576.0:F1} MB"
+                    : $"下载中 {p.Bytes / 1024} KB";
         });
 
         try

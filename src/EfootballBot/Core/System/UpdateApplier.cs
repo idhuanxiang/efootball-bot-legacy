@@ -176,7 +176,7 @@ public static class UpdateApplier
                 bool r2NotFound = false;
                 try
                 {
-                    await DownloadAsync(r2Urls, patchPath, 0, progress: null, expectedSha256: null);
+                    await DownloadAsync(r2Urls, patchPath, 0, progress, expectedSha256: null);
                 }
                 catch (HttpRequestException hre) when (hre.StatusCode == global::System.Net.HttpStatusCode.NotFound)
                 {
@@ -196,13 +196,13 @@ public static class UpdateApplier
                 {
                     var fallbackUrls = urls.Where(u => !u.Contains(".r2.dev", StringComparison.OrdinalIgnoreCase)).ToList();
                     if (fallbackUrls.Count == 0) return null;
-                    await DownloadAsync(fallbackUrls, patchPath, 0, progress: null, expectedSha256: null);
+                    await DownloadAsync(fallbackUrls, patchPath, 0, progress, expectedSha256: null);
                 }
             }
             else
             {
                 // 补丁本体不做哈希校验：即使被篡改，产物 SHA256 也必然对不上，等价于「下载失败」
-                await DownloadAsync(urls, patchPath, 0, progress: null, expectedSha256: null);
+                await DownloadAsync(urls, patchPath, 0, progress, expectedSha256: null);
             }
         }
         catch (Exception ex)
@@ -284,6 +284,10 @@ public static class UpdateApplier
                 if (string.Equals(resp.Content.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase))
                     throw new IOException("远端返回了 HTML 页面而非下载文件");
                 using var stream = await resp.Content.ReadAsStreamAsync(stall.Token);
+                // 差量补丁等调用方不知道总大小时，用响应头 Content-Length 驱动进度条；
+                // 拿不到（chunked）就只显示已下载字节。
+                long total = expectedTotal > 0 ? expectedTotal : (resp.Content.Headers.ContentLength ?? 0);
+                progress?.Report((0, total));
                 long written = 0;
                 int n;
                 while ((n = await stream.ReadAsync(buffer, stall.Token)) > 0)
@@ -292,7 +296,7 @@ public static class UpdateApplier
                     hasher?.AppendData(buffer, 0, n);
                     written += n;
                     stall.CancelAfter(TimeSpan.FromSeconds(60)); // 收到数据即续命
-                    progress?.Report((written, expectedTotal));
+                    progress?.Report((written, total));
                 }
                 if (written == 0)
                     throw new IOException("下载内容为空");
